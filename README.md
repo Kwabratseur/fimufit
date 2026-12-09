@@ -33,6 +33,10 @@ for a password; any user name works). The Docker setup does this already.
    (×0.1, W→kW, …). Everything is merged onto one regular time grid with per-column averaging, gap filling
    (straight line, or hold-last-value for change-only logs) and meter-to-rate conversion. Download the
    merged CSV if you only need that.
+   Files that do not line up can be fixed visually: a timeline shows each column's period and where they
+   overlap, and in the line-up chart you drag a column sideways to move it in time or up and down to shift
+   its values. Exact values, "start together with" another column or a date, and arrow-key nudging are there
+   too. The merge time step can be any value.
 2. **Model** — one equation per line, with a live dependency diagram and checks against your data.
 3. **Test** — run with starting guesses, drag sliders to see what each parameter does, choose how much
    data is kept aside for testing.
@@ -79,6 +83,14 @@ The original API (`Simulate`, `Evolver`, `BulkEvolver`, `BulkError`, `scipyOptim
 `name.json`; without a name nothing is written to disk.
 
 CSV cleaning is available on its own too: `mufit.dataprep.inspect`, `to_series` and `merge`.
+
+## Changes in 0.2.0
+
+* Visual line-up editor in the Data step: per-column time shift and value offset by dragging, a coverage
+  timeline with the overlap period, align-start, keyboard nudging.
+* Per-column time shift (`shift`, seconds) in the column mapping; `dataprep.source_series` and `dataprep.overlap`.
+* Any merge time step, and pick the time column by clicking its header in the file preview.
+* Data-step edits refresh in place instead of reloading the page.
 
 ## Changes in 0.1.0
 

@@ -3,4 +3,4 @@ from .main import (METHODS, METRICS, FitCancelled, MultiFitter, Profile, Profile
                    SimThis, main, metrics, score)
 from .model import EXAMPLE_MODEL, ModelError, compile_model, parse_model  # noqa: F401
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

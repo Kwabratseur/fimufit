@@ -70,6 +70,17 @@ function fmtDuration(seconds) {
   return `${+(seconds / 86400).toFixed(1)} days`;
 }
 
+function fmtShift(seconds) {
+  const sign = seconds < 0 ? "−" : "+";
+  let s = Math.abs(Math.round(seconds));
+  if (s === 0) return "0";
+  const parts = [];
+  for (const [u, n] of [["y", 31557600], ["d", 86400], ["h", 3600], ["min", 60], ["s", 1]]) {
+    if (s >= n && parts.length < 2) { parts.push(`${Math.floor(s / n)} ${u}`); s %= n; }
+  }
+  return sign + parts.join(" ");
+}
+
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const PALETTE = ["#2F6FB2", "#C17C00", "#2E8B57", "#7A4FB0", "#0E8C8C", "#A3452F", "#5A6B78", "#B5367A"];
 const color = (i) => PALETTE[i % PALETTE.length];
@@ -295,8 +306,8 @@ function renderData(main) {
     return;
   }
   main.append(h("h2", {}, "Files"), ...p.files.map((f) => fileCard(f)));
-  main.append(mappingBoard());
-  main.append(mergePanel());
+  S.sections = { board: mappingBoard(), align: alignPanel(), merge: mergePanel() };
+  main.append(S.sections.board, S.sections.align, S.sections.merge);
   main.append(nextBar(p.merged ? `${p.merged.rows.toLocaleString()} rows, every ${fmtDuration(p.merged.interval)}` : "Merge the data to continue",
     "Continue to Model", "model", !!p.merged));
 }
@@ -395,7 +406,14 @@ function fileCard(f) {
         h("datalist", { id: "tzlist" }, ["UTC", "Europe/Amsterdam", "Europe/London", "Europe/Berlin", "America/New_York", "America/Los_Angeles", "Asia/Tokyo"].map((z) => h("option", { value: z }))),
         h("p", { class: "muted", style: { fontSize: ".85rem", marginTop: ".5rem" } }, "Format codes: %Y year, %m month, %d day, %H hour, %M minute, %S second. Everything is converted to UTC so files from different sources line up."),
         h("div", { class: "table-scroll" }, h("table", { class: "data preview-table" },
-          h("thead", {}, h("tr", {}, headers.map((c) => h("th", { class: timeCol.has(c) ? "time" : "" }, c)))),
+          h("thead", {}, h("tr", {}, headers.map((c) => h("th", { class: timeCol.has(c) ? "time" : "" },
+            timeCol.has(c) ? [c, h("small", { style: { display: "block", fontWeight: 400 } }, "time")]
+              : h("button", { class: "linklike", title: `Use "${c}" as the time column`, onclick: async () => {
+                try {
+                  S.project = await api("PATCH", `/api/projects/${p.id}/files/${f.id}`, { time: { mode: "auto", column: c, column2: null } });
+                  await autoMerge(); route(); toast(`Time now read from "${c}"`);
+                } catch (e) { toast(e.message, true); }
+              } }, c, h("small", {}, "use as time")))))),
           h("tbody", {}, (f.preview || []).map((r) => h("tr", {}, r.map((v) => h("td", {}, v)))))))
       )));
 }
@@ -416,8 +434,10 @@ function mappingBoard() {
   }
 
   function chip({ f, c, m }) {
-    const factor = (m.scale && +m.scale !== 1) || (m.offset && +m.offset !== 0)
-      ? `×${fmt(+m.scale || 1, 3)}${+m.offset ? (m.offset > 0 ? "+" : "") + fmt(+m.offset, 3) : ""}` : null;
+    const factor = [
+      (m.scale && +m.scale !== 1) || (m.offset && +m.offset !== 0) ? `×${fmt(+m.scale || 1, 3)}${+m.offset ? (m.offset > 0 ? "+" : "") + fmt(+m.offset, 3) : ""}` : "",
+      +m.shift ? `⇄ ${fmtShift(+m.shift)}` : "",
+    ].filter(Boolean).join(" ") || null;
     const el = h("button", { class: "chip" + (c.numeric ? "" : " text"), draggable: "true", type: "button",
       title: `${c.name} from ${f.name}. Drag to a dataset column, or click for options.`,
       onclick: (e) => chipPopover(e.currentTarget, f, c, m) },
@@ -460,7 +480,7 @@ function mappingBoard() {
         onchange: async (e) => {
           const nv = e.target.value.trim();
           if (!nv || nv === name) return;
-          try { S.project = await api("PATCH", `/api/projects/${p.id}`, { renames: { [name]: nv } }); await autoMerge(); route(); }
+          try { S.project = await api("PATCH", `/api/projects/${p.id}`, { renames: { [name]: nv } }); await refreshData(); }
           catch (err) { toast(err.message, true); e.target.value = name; }
         } }),
       h("div", { class: "chips" }, (byTarget[name] || []).map(chip)),
@@ -507,7 +527,7 @@ function mappingBoard() {
     try {
       S.project = await api("PATCH", `/api/projects/${p.id}/files/${fid}`, { mapping: { [col]: { target } } });
       if (target && !S.project.order.includes(target)) S.project.order.push(target);
-      await autoMerge(); route();
+      await refreshData();
     } catch (e) { toast(e.message, true); }
   }
   async function setTarget(name, patch) {
@@ -515,7 +535,7 @@ function mappingBoard() {
     await saveProject({ targets });
   }
   async function saveProject(patch) {
-    try { S.project = await api("PATCH", `/api/projects/${p.id}`, patch); await autoMerge(); route(); }
+    try { S.project = await api("PATCH", `/api/projects/${p.id}`, patch); await refreshData(); }
     catch (e) { toast(e.message, true); }
   }
 }
@@ -542,7 +562,7 @@ function chipPopover(anchor, f, c, m) {
       const target = targetSel.value === "__new" ? newName.value.trim() : targetSel.value || null;
       try {
         S.project = await api("PATCH", `/api/projects/${p.id}/files/${f.id}`, { mapping: { [c.name]: { target, scale: +scale.value || 1, offset: +offset.value || 0 } } });
-        close(); await autoMerge(); route();
+        close(); await refreshData();
       } catch (e) { toast(e.message, true); }
     } }, "Apply"), h("button", { class: "ghost", onclick: close }, "Cancel")));
   document.body.append(pop);
@@ -569,7 +589,17 @@ function mergePanel() {
   const statsBox = h("div", { class: "table-scroll" });
   const intervals = [["", `Automatic${p.merged ? ` (${fmtDuration(p.merged.interval)})` : ""}`], ["60", "1 minute"], ["300", "5 minutes"],
     ["600", "10 minutes"], ["900", "15 minutes"], ["1800", "30 minutes"], ["3600", "1 hour"], ["86400", "1 day"]];
+  if (mc.interval && !intervals.some(([v]) => v === String(mc.interval))) intervals.push([String(mc.interval), fmtDuration(mc.interval)]);
+  intervals.push(["custom", "Other…"]);
   const fInt = h("select", {}, intervals.map(([v, l]) => h("option", { value: v, selected: String(mc.interval || "") === v }, l)));
+  const fIntNum = h("input", { type: "number", min: 1, step: "any", value: 2, style: { width: "5rem" }, "aria-label": "Time step amount" });
+  const fIntUnit = h("select", { "aria-label": "Time step unit" }, [["1", "seconds"], ["60", "minutes"], ["3600", "hours"], ["86400", "days"]].map(([v, l]) => h("option", { value: v, selected: v === "60" }, l)));
+  const fIntCustom = h("span", { class: "row center", hidden: true, style: { gap: ".4rem" } }, fIntNum, fIntUnit,
+    h("button", { class: "ghost small", onclick: () => {
+      const sec = Math.max(1, Math.round(+fIntNum.value * +fIntUnit.value));
+      if (!intervals.some(([v]) => v === String(sec))) fInt.insertBefore(h("option", { value: String(sec) }, fmtDuration(sec)), fInt.lastChild);
+      fInt.value = String(sec); fIntCustom.hidden = true; apply();
+    } }, "Use"));
   const fGap = h("input", { type: "number", min: 0, value: mc.gap_limit ?? 12, style: { width: "6rem" } });
   const fStart = h("input", { type: "datetime-local", value: (mc.start || "").replace(" ", "T").slice(0, 16) });
   const fEnd = h("input", { type: "datetime-local", value: (mc.end || "").replace(" ", "T").slice(0, 16) });
@@ -580,7 +610,8 @@ function mergePanel() {
       await autoMerge(); route();
     } catch (e) { toast(e.message, true); }
   };
-  [fInt, fGap, fStart, fEnd].forEach((el) => el.addEventListener("change", apply));
+  fInt.addEventListener("change", () => { if (fInt.value === "custom") { fIntCustom.hidden = false; fIntNum.focus(); } else { fIntCustom.hidden = true; apply(); } });
+  [fGap, fStart, fEnd].forEach((el) => el.addEventListener("change", apply));
 
   const show = (r) => {
     if (r.error) { chartBox.replaceChildren(h("div", { class: "note bad" }, r.error)); return; }
@@ -605,11 +636,295 @@ function mergePanel() {
       p.merged ? h("a", { class: "button ghost small", href: `/api/projects/${p.id}/merged.csv` }, "Download merged CSV") : null),
     p.merged ? h("p", { class: "muted" }, `${new Date(p.merged.start + "Z").toUTCString().slice(5, 22)} to ${new Date(p.merged.end + "Z").toUTCString().slice(5, 22)} UTC · ${p.merged.rows.toLocaleString()} rows`) : null,
     h("div", { class: "row", style: { marginBottom: "1rem" } },
-      h("label", { class: "field" }, h("span", {}, "Time step"), fInt),
+      h("label", { class: "field" }, h("span", {}, "Time step"), h("span", { class: "row center", style: { gap: ".4rem" } }, fInt, fIntCustom)),
       h("label", { class: "field" }, h("span", {}, "Fill gaps up to (steps)"), fGap),
       h("label", { class: "field" }, h("span", {}, "From (UTC)"), fStart),
       h("label", { class: "field" }, h("span", {}, "Until (UTC)"), fEnd)),
     chartBox, statsBox);
+}
+
+// ---- alignment editor: drag columns in time (left/right) and value (up/down)
+const toMs = (t) => Date.parse(t.replace(" ", "T") + "Z");
+const msToStr = (ms) => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+
+/** Rebuild the Data step's lower sections in place (keeps the page where it is). */
+async function refreshData(merge = true) {
+  if (merge) await autoMerge();
+  if (!S.sections) return route();
+  for (const [key, make] of Object.entries({ board: mappingBoard, align: alignPanel, merge: mergePanel })) {
+    const fresh = make();
+    S.sections[key].replaceWith(fresh);
+    S.sections[key] = fresh;
+  }
+}
+
+function alignPanel() {
+  const p = S.project;
+  const panel = h("section", { class: "panel align" });
+  if (!p.files.length || !p.order.length) return panel;
+  const A = S.align = S.align && S.align.pid === p.id ? S.align : { pid: p.id, selected: null, mode: "move", xrange: null };
+  const timeline = h("div", { class: "timeline" });
+  const chart = h("div", { class: "plot lanes", tabindex: "0", "aria-label": "Columns over time. In Move mode drag a line, or use the arrow keys to nudge the selected column." });
+  const side = h("div", { class: "align-side" });
+  const status = h("p", { class: "muted align-status" }, "Loading columns…");
+  const modeSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Mouse mode" },
+    [["move", "Move columns"], ["zoom", "Zoom and pan"]].map(([v, l]) => h("label", {},
+      h("input", { type: "radio", name: "alignmode", value: v, checked: A.mode === v }), l)));
+  modeSeg.addEventListener("change", () => { A.mode = $("input:checked", modeSeg).value; drawLanes(); });
+
+  panel.append(
+    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, "Line up in time and value"), h("span", { class: "spacer" }), modeSeg),
+    h("p", { class: "muted" }, "Each bar is one file column. Drag a bar or a line sideways to move it in time, or a line up or down to shift its values. The shaded band is the period where all columns have data."),
+    timeline, status,
+    h("div", { class: "align-grid" }, chart, side));
+
+  let lanes = [], ov = null;
+  api("GET", `/api/projects/${p.id}/sources`).then((r) => {
+    lanes = r.lanes.map((l) => ({ ...l, xs: l.x.map(toMs), key: `${l.fid}::${l.col}` }));
+    ov = r.overlap ? r.overlap.map(toMs) : null;
+    if (!lanes.length) { status.textContent = "No columns in use yet."; return; }
+    if (!lanes.some((l) => l.key === A.selected)) A.selected = lanes[0].key;
+    status.textContent = ov ? `All columns overlap from ${msToStr(ov[0])} to ${msToStr(ov[1])} UTC (${fmtDuration((ov[1] - ov[0]) / 1000)}).`
+      : "These columns have no period in common. Move them in time until the bars overlap.";
+    status.classList.toggle("warn-text", !ov);
+    drawTimeline(); drawLanes(); drawSide();
+  }).catch((e) => { status.textContent = e.message; });
+
+  const sel = () => lanes.find((l) => l.key === A.selected);
+  const select = (key) => {
+    A.selected = key;
+    $$(".tl-row", timeline).forEach((row) => row.classList.toggle("on", lanes[+row.dataset.i].key === key));
+    highlight(); drawSide();
+  };
+
+  async function commit(lane, patch) {
+    if (Object.values(patch).some((v) => !Number.isFinite(v))) { drawTimeline(); drawLanes(); return; }
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}/files/${lane.fid}`, { mapping: { [lane.col]: patch } });
+      await refreshData();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  // ---------- timeline: one bar per column over the full period
+  function drawTimeline() {
+    const lo = Math.min(...lanes.map((l) => l.xs[0])), hi = Math.max(...lanes.map((l) => l.xs[l.xs.length - 1]));
+    const pad = (hi - lo) * 0.03 || 3600e3, t0 = lo - pad, t1 = hi + pad;
+    const W = 1000, rowH = 26, labelW = 230, H = lanes.length * rowH + 26;
+    const X = (t) => labelW + (t - t0) / (t1 - t0) * (W - labelW - 10);
+    const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Time coverage of each column">`;
+    if (ov) svg += `<rect x="${X(ov[0])}" y="0" width="${Math.max(2, X(ov[1]) - X(ov[0]))}" height="${H - 22}" class="tl-overlap"/>`;
+    const ticks = niceTimeTicks(t0, t1, 6);
+    ticks.forEach((t) => { svg += `<line x1="${X(t)}" x2="${X(t)}" y1="0" y2="${H - 22}" class="tl-grid"/><text x="${X(t)}" y="${H - 6}" text-anchor="middle" class="tl-tick">${esc(tickLabel(t, t1 - t0))}</text>`; });
+    lanes.forEach((l, i) => {
+      const y = i * rowH + 4, x0 = X(l.xs[0]), x1 = X(l.xs[l.xs.length - 1]);
+      const on = l.key === A.selected;
+      svg += `<g class="tl-row${on ? " on" : ""}" data-i="${i}">
+        <text x="${labelW - 8}" y="${y + 13}" text-anchor="end" class="tl-label">${esc(l.target)} <tspan class="tl-src">· ${esc(l.col.length > 18 ? l.col.slice(0, 17) + "…" : l.col)}</tspan></text>
+        <rect x="${x0}" y="${y}" width="${Math.max(4, x1 - x0)}" height="${rowH - 8}" rx="3" class="tl-bar" fill="${fileColor(p, l.fid)}"/>
+        ${+l.shift ? (x1 + 90 > W
+          ? `<text x="${x0 - 6}" y="${y + 13}" class="tl-shift" text-anchor="end">${esc(fmtShift(+l.shift))}</text>`
+          : `<text x="${x1 + 6}" y="${y + 13}" class="tl-shift">${esc(fmtShift(+l.shift))}</text>`) : ""}
+      </g>`;
+    });
+    svg += "</svg>";
+    timeline.innerHTML = svg;
+    const el = timeline.firstChild;
+    $$(".tl-row", el).forEach((row) => {
+      const i = +row.dataset.i, lane = lanes[i], bar = $(".tl-bar", row);
+      row.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        select(lane.key);
+        const startX = e.clientX, scale = (t1 - t0) / ((W - labelW - 10) * el.getBoundingClientRect().width / W);
+        const x0 = +bar.getAttribute("x");
+        let dms = 0;
+        const move = (ev) => {
+          dms = snapMs((ev.clientX - startX) * scale, t1 - t0);
+          $$(".tl-bar", el)[i].setAttribute("x", x0 + (dms / (t1 - t0)) * (W - labelW - 10));
+          status.textContent = `Moving ${lane.target} · ${lane.col} by ${fmtShift(dms / 1000)}`;
+          status.classList.remove("warn-text");
+        };
+        const up = () => {
+          window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+          if (Math.abs(dms) >= 1000) commit(lane, { shift: (+lane.shift || 0) + dms / 1000 });
+        };
+        window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+      });
+    });
+  }
+
+  // ---------- lane chart: one panel per column, shared time axis
+  function drawLanes() {
+    const n = lanes.length, gap = 0.025, hEach = (1 - gap * (n - 1)) / n, grid = css("--rule-2");
+    const traces = [], layout = { height: Math.max(300, 110 * n + 50), showlegend: false, hovermode: "closest",
+      margin: { l: 70, r: 12, t: 8, b: 30 }, dragmode: A.mode === "move" ? false : "zoom" };
+    lanes.forEach((l, i) => {
+      const ax = i === 0 ? "" : String(i + 1);
+      traces.push({ x: l.x, y: l.y, type: "scattergl", mode: "lines", name: `${l.target} · ${l.col}`,
+        line: { width: l.key === A.selected ? 2.4 : 1.3, color: fileColor(p, l.fid) }, xaxis: "x", yaxis: "y" + ax,
+        hovertemplate: `${l.target} · ${l.col}<br>%{x}<br>%{y}<extra></extra>` });
+      const top = 1 - i * (hEach + gap);
+      layout["yaxis" + ax] = { domain: [top - hEach, top], gridcolor: grid, zeroline: false, fixedrange: A.mode === "move",
+        title: { text: l.target, font: { size: 12 } }, automargin: true };
+    });
+    layout.xaxis = { type: "date", gridcolor: grid, anchor: "y" + (n === 1 ? "" : n), range: A.xrange || undefined };
+    layout.shapes = ov ? [{ type: "rect", xref: "x", yref: "paper", x0: msToStr(ov[0]), x1: msToStr(ov[1]), y0: 0, y1: 1,
+      fillcolor: css("--measured"), opacity: 0.07, line: { width: 0 } }] : [];
+    chart.classList.toggle("moving", A.mode === "move");
+    draw(chart, traces, layout);
+    if (!chart.dataset.bound) { bindDrag(); chart.dataset.bound = "1"; }
+  }
+
+  function highlight() {
+    if (!chart.data) return;
+    Plotly.restyle(chart, { "line.width": lanes.map((l) => (l.key === A.selected ? 2.4 : 1.3)) });
+  }
+
+  function laneAt(e) {
+    const fl = chart._fullLayout;
+    if (!fl) return null;
+    const r = chart.getBoundingClientRect(), sz = fl._size;
+    const px = e.clientX - r.left - sz.l, py = e.clientY - r.top - sz.t;
+    if (px < 0 || px > sz.w || py < 0 || py > sz.h) return null;
+    const yf = 1 - py / sz.h;
+    const i = lanes.findIndex((_, k) => { const d = fl["yaxis" + (k ? k + 1 : "")].domain; return yf >= d[0] && yf <= d[1]; });
+    return i < 0 ? null : { i, px, py, sz, fl };
+  }
+
+  function bindDrag() {
+    chart.addEventListener("pointerdown", (e) => {
+      if (A.mode !== "move" || e.button !== 0) return;
+      const hit = laneAt(e);
+      if (!hit) return;
+      e.preventDefault(); e.stopPropagation();
+      chart.focus({ preventScroll: true });
+      const { i, sz, fl } = hit, lane = lanes[i];
+      select(lane.key);
+      const xa = fl.xaxis, ya = fl["yaxis" + (i ? i + 1 : "")];
+      const msPerPx = (xa.r2l(xa.range[1]) - xa.r2l(xa.range[0])) / sz.w;
+      const yr = ya.range.slice(), valPerPx = (yr[1] - yr[0]) / ((ya.domain[1] - ya.domain[0]) * sz.h);
+      Plotly.relayout(chart, { [`yaxis${i ? i + 1 : ""}.range`]: yr, [`yaxis${i ? i + 1 : ""}.autorange`]: false });
+      const sx = e.clientX, sy = e.clientY;
+      let axis = null, dms = 0, dval = 0, frame = 0;
+      const move = (ev) => {
+        const dx = ev.clientX - sx, dy = ev.clientY - sy;
+        if (!axis && Math.hypot(dx, dy) > 5) axis = Math.abs(dx) >= Math.abs(dy) ? "time" : "value";
+        if (!axis) return;
+        if (axis === "time") { dms = snapMs(dx * msPerPx, msPerPx * sz.w); dval = 0; }
+        else { dval = snapVal(-dy * valPerPx, yr[1] - yr[0]); dms = 0; }
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => {
+          Plotly.restyle(chart, { x: [dms ? lane.xs.map((t) => msToStr(t + dms)) : lane.x], y: [lane.y.map((v) => (v == null ? v : v + dval))] }, [i]);
+          status.classList.remove("warn-text");
+          status.textContent = axis === "time" ? `Moving ${lane.target} · ${lane.col} by ${fmtShift(dms / 1000)}`
+            : `Shifting ${lane.target} · ${lane.col} values by ${dval > 0 ? "+" : ""}${fmt(dval, 3)}`;
+        });
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+        A.xrange = xa.range.slice();
+        if (axis === "time" && Math.abs(dms) >= 1000) commit(lane, { shift: (+lane.shift || 0) + dms / 1000 });
+        else if (axis === "value" && dval !== 0) commit(lane, { offset: (+lane.offset || 0) + dval });
+        else drawLanes();
+      };
+      window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+    }, true);
+    chart.addEventListener("plotly_relayout", () => { if (chart._fullLayout) A.xrange = chart._fullLayout.xaxis.range.slice(); });
+    // keyboard: arrows nudge the selected column (Shift = bigger steps)
+    chart.addEventListener("keydown", (e) => {
+      const lane = sel();
+      if (!lane || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+      e.preventDefault();
+      const step = (p.merged && p.merged.interval) || lane.step || 60;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        const d = (e.shiftKey ? 86400 : step) * (e.key === "ArrowLeft" ? -1 : 1);
+        commit(lane, { shift: (+lane.shift || 0) + d });
+      } else {
+        const vals = lane.y.filter((v) => v != null);
+        const span = (Math.max(...vals) - Math.min(...vals)) || 1;
+        const d = snapVal(span * (e.shiftKey ? 0.1 : 0.01), span) * (e.key === "ArrowDown" ? -1 : 1);
+        commit(lane, { offset: (+lane.offset || 0) + d });
+      }
+    });
+  }
+
+  // ---------- exact values for the selected column
+  function drawSide() {
+    const lane = sel();
+    if (!lane) { side.replaceChildren(); return; }
+    const sh = +lane.shift || 0;
+    const unitSel = h("select", { "aria-label": "Shift unit" }, [["60", "minutes"], ["3600", "hours"], ["86400", "days"], ["31557600", "years"]].map(([v, l]) => h("option", { value: v }, l)));
+    const best = [31557600, 86400, 3600, 60].find((u) => Math.abs(sh) >= u && Math.abs(sh / u - Math.round(sh / u)) < 1e-6) || (Math.abs(sh) >= 86400 ? 86400 : Math.abs(sh) >= 3600 ? 3600 : 60);
+    unitSel.value = String(best);
+    const shiftIn = h("input", { type: "number", step: "any", value: +(sh / best).toPrecision(8), style: { width: "7rem" }, "aria-label": "Time shift" });
+    unitSel.addEventListener("change", () => { shiftIn.value = +(sh / +unitSel.value).toPrecision(8); });
+    const scaleIn = h("input", { type: "number", step: "any", value: lane.scale ?? 1 });
+    const offIn = h("input", { type: "number", step: "any", value: lane.offset ?? 0 });
+    const others = lanes.filter((l) => l.key !== lane.key);
+    const alignSel = h("select", { "aria-label": "Align start with" },
+      others.map((l) => h("option", { value: l.key }, `${l.target} · ${l.col}`)), h("option", { value: "__date" }, "a date…"));
+    const alignDate = h("input", { type: "datetime-local", hidden: !others.length, value: msToStr(lane.xs[0]).replace(" ", "T").slice(0, 16) });
+    if (others.length) alignDate.hidden = true; else alignSel.value = "__date";
+    alignSel.addEventListener("change", () => { alignDate.hidden = alignSel.value !== "__date"; });
+    const file = p.files.find((f) => f.id === lane.fid);
+    const siblings = Object.entries(file.mapping).filter(([c, m]) => m.target && c !== lane.col);
+
+    side.replaceChildren(
+      h("h3", {}, lane.target, h("small", { class: "muted", style: { display: "block", fontWeight: 400 } }, `${lane.col} from ${lane.file}`)),
+      h("p", { class: "muted", style: { fontSize: ".85rem" } }, `${msToStr(lane.xs[0])} to ${msToStr(lane.xs[lane.xs.length - 1])} UTC · ${lane.n.toLocaleString()} readings${lane.step ? `, about every ${fmtDuration(Math.round(lane.step))}` : ""}`),
+      h("label", { class: "field" }, h("span", {}, "Move in time"), h("span", { class: "row center", style: { gap: ".4rem" } }, shiftIn, unitSel)),
+      h("p", { class: "muted", style: { fontSize: ".8rem", margin: ".2rem 0 .6rem" } }, "Positive is later, negative is earlier."),
+      h("div", { class: "row" }, h("label", { class: "field" }, h("span", {}, "Multiply by"), scaleIn), h("label", { class: "field" }, h("span", {}, "Then add"), offIn)),
+      h("div", { class: "row", style: { marginTop: ".6rem" } },
+        h("button", { onclick: () => commit(lane, { shift: +shiftIn.value * +unitSel.value, scale: +scaleIn.value || 1, offset: +offIn.value || 0 }) }, "Apply"),
+        h("button", { class: "ghost", onclick: () => commit(lane, { shift: 0, scale: 1, offset: 0 }) }, "Reset")),
+      h("h4", { style: { margin: "1.1rem 0 .4rem" } }, "Start together with"),
+      h("div", { class: "row center", style: { gap: ".4rem" } }, alignSel, alignDate,
+        h("button", { class: "ghost", onclick: () => {
+          const target = alignSel.value === "__date" ? toMs(alignDate.value.replace("T", " ") + ":00") : lanes.find((l) => l.key === alignSel.value).xs[0];
+          if (Number.isNaN(target)) return toast("Pick a date first", true);
+          commit(lane, { shift: (+lane.shift || 0) + (target - lane.xs[0]) / 1000 });
+        } }, "Align")),
+      siblings.length ? h("div", { style: { marginTop: "1rem" } },
+        h("button", { class: "ghost small", onclick: async () => {
+          const mapping = {};
+          siblings.forEach(([c]) => { mapping[c] = { shift: +lane.shift || 0 }; });
+          try { S.project = await api("PATCH", `/api/projects/${p.id}/files/${lane.fid}`, { mapping }); await refreshData(); }
+          catch (e) { toast(e.message, true); }
+        } }, `Give the other ${siblings.length} column${siblings.length > 1 ? "s" : ""} of ${lane.file} the same time shift`)) : null,
+      h("p", { class: "muted", style: { fontSize: ".8rem", marginTop: "1rem" } }, "With the chart focused, the arrow keys nudge this column: ← → by one time step, ↑ ↓ by 1% of its range. Hold Shift for a day or 10%."));
+  }
+  return panel;
+}
+
+function snapMs(ms, visibleSpan) {
+  // round to a step that suits the zoom level
+  const steps = [1e3, 60e3, 300e3, 900e3, 3600e3, 21600e3, 86400e3, 7 * 86400e3];
+  const want = visibleSpan / 400;
+  const step = steps.find((s) => s >= want) || steps[steps.length - 1];
+  return Math.round(ms / step) * step;
+}
+
+function snapVal(v, span) {
+  const step = Math.pow(10, Math.floor(Math.log10(Math.max(span, 1e-12) / 200)));
+  return Math.round(v / step) * step;
+}
+
+function niceTimeTicks(t0, t1, n) {
+  const span = t1 - t0, day = 86400e3;
+  const steps = [3600e3, 6 * 3600e3, day, 7 * day, 30 * day, 91 * day, 365.25 * day, 2 * 365.25 * day, 5 * 365.25 * day];
+  const step = steps.find((s) => span / s <= n) || steps[steps.length - 1];
+  const out = [];
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) out.push(t);
+  return out;
+}
+
+function tickLabel(t, span) {
+  const d = new Date(t);
+  if (span > 2 * 365 * 86400e3) return String(d.getUTCFullYear());
+  if (span > 60 * 86400e3) return d.toLocaleDateString(undefined, { month: "short", year: "numeric", timeZone: "UTC" });
+  if (span > 2 * 86400e3) return d.toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
+  return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
 }
 
 // ------------------------------------------------------------------ step 2: model

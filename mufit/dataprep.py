@@ -272,29 +272,58 @@ def default_mapping(columns):
     return out
 
 
-def to_series(raw, fcfg):
-    """! Read one file with its config and return a DataFrame: datetime index, target column names.
+def source_series(raw, fcfg, only=None):
+    """! Every mapped column of one file as its own Series, after unit conversion and time shift.
 
-    fcfg = {"settings": {...}, "time": {...}, "mapping": {orig: {"target", "scale", "offset"}}}
+    Mapping entries: {"target", "scale", "offset", "shift"} where shift is in seconds
+    (positive = later). The file-wide shift lives in fcfg["time"]["shift_hours"].
+
+    @param only  optional list of original column names to return (default: all mapped columns)
+    @return dict {original column name: pd.Series with a sorted datetime index}
     """
     settings = fcfg["settings"]
     df = read(raw, settings)
     idx = parse_time(df, fcfg.get("time", {}))
-    out = pd.DataFrame(index=idx)
+    out = {}
     for orig, m in fcfg.get("mapping", {}).items():
-        tgt = m.get("target")
-        if not tgt or orig not in df.columns:
+        if orig not in df.columns:
+            continue
+        if only is not None:
+            if orig not in only:
+                continue
+        elif not m.get("target"):
             continue
         vals = to_number(df[orig], settings.get("decimal", ".")).to_numpy()
         vals = vals * float(m.get("scale", 1.0) or 1.0) + float(m.get("offset", 0.0) or 0.0)
-        if tgt in out.columns:  # two columns of one file mapped to the same target: keep the first value
-            out[tgt] = out[tgt].fillna(pd.Series(vals, index=idx))
-        else:
-            out[tgt] = vals
-    out = out[~out.index.isna()]
-    out = out.sort_index()
-    out = out.groupby(level=0).mean()
+        shifted = idx + pd.to_timedelta(float(m.get("shift", 0) or 0), unit="s")
+        ser = pd.Series(vals, index=shifted, name=orig)
+        ser = ser[~ser.index.isna()].sort_index()
+        out[orig] = ser.groupby(level=0).mean()
     return out
+
+
+def to_series(raw, fcfg):
+    """! Read one file with its config and return a DataFrame: datetime index, target column names.
+
+    fcfg = {"settings": {...}, "time": {...}, "mapping": {orig: {"target", "scale", "offset", "shift"}}}
+    Two columns of one file mapped to the same target are combined (first one wins where both have a value).
+    """
+    parts = {}
+    for orig, ser in source_series(raw, fcfg).items():
+        tgt = fcfg["mapping"][orig]["target"]
+        parts[tgt] = ser if tgt not in parts else parts[tgt].combine_first(ser)
+    if not parts:
+        return pd.DataFrame(index=pd.DatetimeIndex([]))
+    return pd.DataFrame(parts).sort_index()
+
+
+def overlap(series):
+    """! The period in which every given series has data: (start, end) or None."""
+    spans = [(s.dropna().index.min(), s.dropna().index.max()) for s in series if s.notna().any()]
+    if not spans:
+        return None
+    start, end = max(a for a, _ in spans), min(b for _, b in spans)
+    return (start, end) if start <= end else None
 
 
 def suggest_interval(frames):
