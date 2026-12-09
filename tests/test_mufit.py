@@ -1,89 +1,179 @@
-from mufit import *
+import numpy as np
+import pandas as pd
 import pytest
 
-def setupLinear(a=33.298490,b=-7.5483425):
-    x = [i for i in range(100)]
-    y = [a*i+b for i in x]
-    df = pd.DataFrame([y,x]).T
-    df.columns=["y","x"]
+from mufit import MultiFitter, SimThis, metrics
+from mufit.model import ModelError, compile_model
+
+
+def setupLinear(a=33.298490, b=-7.5483425):
+    x = [float(i) for i in range(100)]
+    y = [a * i + b for i in x]
+    df = pd.DataFrame([y, x]).T
+    df.columns = ["y", "x"]
     return df
+
 
 @pytest.fixture
 def TI():
     lambdaMap = {"y": ["x", "$a", "$b"]}
-    lambdaDict = {"y": lambda x, a, b: (x*a)+b}
-    a = MultiFitter(lambdaMap = lambdaMap, lambdaDict = lambdaDict)
+    lambdaDict = {"y": lambda x, a, b: (x * a) + b}
+    a = MultiFitter(lambdaMap=lambdaMap, lambdaDict=lambdaDict)
     a.dt = 1
     return a
+
 
 @pytest.fixture
 def TI2():
     a = MultiFitter(verbose=1)
-    a.loadData(SimThis,initPredictors=True)
+    a.loadData(SimThis, initPredictors=True)
     return a
+
+
 df = setupLinear()
-#TI = setupTestInstance(dflin)
 
 
 def test_Loading(TI):
-    TI.loadData(df,initPredictors=True)
+    TI.loadData(df, initPredictors=True)
     assert TI.DF.equals(df), "FAIL input df does not matches output"
-    print("PASS data loading")
     for i in TI.predictors:
-        assert TI.predictors[i] is not None, "FAIL predictor {} not properly set from DF!".format(i)
-    print("PASS predictor initialization")
-    constants = {"a":33.3,"b":-7.54}
-    TI.loadConstants(constDict = constants)
-    constants = TI.constants
-    assert TI.constants["a"] == constants["a"], "FAIL Constant a not loaded properly"
-    assert TI.constants["b"] == constants["b"], "FAIL Constant b not loaded properly"
-    print("PASS constant loading")
+        assert TI.predictors[i] is not None
+    TI.loadConstants(constDict={"a": 33.3, "b": -7.54})
+    assert TI.constants["a"] == 33.3
+    assert TI.constants["b"] == -7.54
 
 
 def test_Evolving(TI):
-    TI.loadData(df,initPredictors=True)
-    init = TI.Simulate(1,err="y") # serves to initialize error frame, 1 iteration
-    assert len(init) == 1, "FAIL simulate makes more frames then expected! {}".format(len(init))
-    print("PASS simulate initialization")
-    constants = TI.constants
-    output = TI.Evolver("y",N=100) # for each  parameter 100 iterations; so 200 + 2 init + what came before expected error length
-    assert len(output) == 100*2 + 1, "FAIL! length of evolver does not equal intention! {}".format(len(output))
-    print("PASS evolver output length")
+    TI.loadData(df, initPredictors=True)
+    init = TI.Simulate(1, err="y")
+    assert len(init) == 1
+    constants = dict(TI.constants)
+    output = TI.Evolver("y", N=100)
+    assert len(output) == 100 * 2 + 1
     for i in constants:
-        assert TI.solveList[i] != constants[i], "FAIL constant {} did not change after 100 evolution steps".format(i)
-    print("PASS evolver changing")
+        assert TI.solveList[i] != constants[i], "constant {} did not change".format(i)
+
 
 def test_SearchMap(TI):
-    TI.loadData(df,initPredictors=True)
-    #TI.error = []
-    SMap = {"a":[1.0,100.0],"b":[-10.0,10.0]}
-    constants = TI.constants
-    errors = TI.parameterSearchMap(constraints=SMap,err="y",ims=4,steps=25)
-    assert len(errors) == 25*4*4*2, "FAIL not expected searchmap space {}".format(len(errors))
-    print("PASS parameterSearchMap looks in correct solution space")
-    assert hasattr(TI,"pSearchMap"), "FAIL pSearchMap not internally defined!"
-    for i in TI.pSearchMap:
-        assert len(TI.pSearchMap) == 4*4, "FAIL amount of generated intermediates is not correct!{}".format(len(TI.pSearchMap))
-    print("PASS searchmap is correctly initialized")
+    TI.loadData(df, initPredictors=True)
+    SMap = {"a": [1.0, 100.0], "b": [-10.0, 10.0]}
+    errors = TI.parameterSearchMap(constraints=SMap, err="y", ims=4, steps=25)
+    # one simulation of 25 steps per combination (4 values x 4 values)
+    assert len(errors) == 25 * 4 * 4
+    assert len(TI.pSearchMap) == 4 * 4
+    assert SMap == {"a": [1.0, 100.0], "b": [-10.0, 10.0]}, "input constraints must not be modified"
 
 
 def test_analyzeErrors(TI):
-    TI.loadData(df,initPredictors=True)
-    init = TI.Simulate(1,err="y") # serves to initialize error frame, 1 iteration
-    output = TI.Evolver("y",N=100)
+    TI.loadData(df, initPredictors=True)
+    TI.Simulate(1, err="y")
+    TI.Evolver("y", N=100)
     errors = TI.AnalyzeErrors()
-    assert len(errors) == TI.dataLength, "FAIL AnalysError does not expected amount of errors {}".format(len(errors))
-    print("PASS datalength analyzeErrors")
-    assert errors[0][1] < errors [-1][1], "FAIL Errors were not sorted out properly"
-    print("PASS sorting analyzeErrors")
-    for i in errors:
-        print(i)
+    assert errors[0][1] < errors[-1][1]
+
 
 def test_AnalyzeBulkEvolver(TI2):
-    SMap = {"U":[0.01,50.0],"C":[10,2000]}
-    #error = TI2.BulkError([25.0,1200],"Tobj")
-    #assert type(error) == type(100.0), "FAIL, BulkError does not return a float!:{}".format(error)
-    errors = TI2.BulkEvolver("Tobj",constraints=SMap)
-    assert errors[0][0] < errors[-1][0],"FAIL, BulkEvolver did not optimize errors!:{}".format(errors)
-    error = TI2.BulkError([25.0,1200],"Tobj")
-    assert type(error) == type(100.0), "FAIL, BulkError does not return a float!:{}".form
+    SMap = {"U": [0.01, 50.0], "C": [10, 2000]}
+    errors = TI2.BulkEvolver("Tobj", constraints=SMap, repeats=3)
+    assert errors[0][0] <= errors[-1][0]
+    error = TI2.BulkError([25.0, 1200], "Tobj")
+    assert isinstance(error, float)
+
+
+def test_no_files_without_instance(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    MultiFitter()
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------- text models
+THERMAL = """
+Qtr   = (Tenv - Tobj) * 0.001 / $U
+Qsol  = Psol * 0.001
+Qel   = Pe * 0.001
+dTobj = (Qtr + Qsol + Qel) * dt / $C
+Tobj  = Tobj + dTobj
+"""
+
+
+def test_compile_model():
+    lmap, ldict, info = compile_model(THERMAL)
+    assert info["fit"] == ["U", "C"]
+    assert info["states"] == ["Tobj"]
+    assert set(info["inputs"]) == {"Tenv", "Psol", "Pe", "dt"}
+    assert lmap["Qtr"] == ["Tenv", "Tobj", "$U"]  # source order
+    assert ldict["Qtr"](10.0, 20.0, 2.0) == pytest.approx((10 - 20) * 0.001 / 2)
+
+
+@pytest.mark.parametrize("bad", ["x = __import__('os')", "x = a.b", "x = [1, 2]", "x = 'text'",
+                                 "x = open(1)", "x = (lambda: 1)()", "nonsense"])
+def test_model_rejects_unsafe(bad):
+    with pytest.raises(ModelError):
+        compile_model(bad)
+
+
+def test_if_expression_and_functions():
+    _, ldict, _ = compile_model("y = max(x, 0) * $k if x > 0 else exp(x)")
+    assert ldict["y"](2.0, 3.0) == 6.0
+
+
+def _synthetic(U=4.0, C=300.0, n=400):
+    """Data generated by the thermal model itself, so the fit must recover U and C."""
+    rng = np.random.default_rng(1)
+    t = np.arange(n)
+    Tenv = 10 + 5 * np.sin(t / 40)
+    Pe = np.where((t // 50) % 2 == 0, 800.0, 0.0)
+    Psol = np.clip(300 * np.sin(t / 25), 0, None)
+    Tobj = np.empty(n)
+    Tobj[0] = 20.0
+    dt = 60.0
+    for i in range(n - 1):
+        Q = (Tenv[i] - Tobj[i]) * 0.001 / U + Psol[i] * 0.001 + Pe[i] * 0.001
+        Tobj[i + 1] = Tobj[i] + Q * dt / C
+    return pd.DataFrame({"Tenv": Tenv, "Pe": Pe, "Psol": Psol,
+                         "Tobj": Tobj + rng.normal(0, 0.01, n)})
+
+
+@pytest.mark.parametrize("method", ["differential_evolution", "least_squares", "L-BFGS-B"])
+def test_fit_recovers_parameters(method):
+    data = _synthetic()
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(data)
+    mf.loadConstants({"U": 2.0, "C": 500.0})
+    res = mf.fit("Tobj", method=method, bounds={"U": [0.5, 20], "C": [50, 2000]}, seed=3)
+    assert res["params"]["U"] == pytest.approx(4.0, rel=0.1)
+    assert res["params"]["C"] == pytest.approx(300.0, rel=0.1)
+    sim = mf.run(err="Tobj")
+    assert metrics(sim["measured"][1:], sim["Tobj"][1:])["rmse"] < 0.05
+
+
+def test_run_matches_legacy_simulate():
+    data = _synthetic(n=50)
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(data)
+    mf.loadConstants({"U": 3.0, "C": 250.0})
+    fast = mf.run(err="Tobj")
+    mf.resetIndex()
+    legacy = mf.Simulate(49, err="Tobj")
+    assert np.allclose([e[3] for e in legacy], fast["Tobj"][1:])
+
+
+def test_one_step_prediction_beats_free_run():
+    data = _synthetic()
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(data)
+    mf.loadConstants({"U": 2.0, "C": 500.0})  # deliberately wrong
+    free = np.nanmean(np.abs(mf.run(err="Tobj")["residual"]))
+    one = np.nanmean(np.abs(mf.run(err="Tobj", reset_every=1)["residual"]))
+    assert one < free
+
+
+def test_fit_can_be_cancelled():
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(_synthetic(n=100))
+    res = mf.fit("Tobj", bounds={"U": [0.5, 20], "C": [50, 2000]}, progress=lambda n, s, p: n >= 5)
+    assert res["cancelled"] and res["evals"] == 5

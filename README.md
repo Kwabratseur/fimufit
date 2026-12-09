@@ -1,55 +1,105 @@
-# Fast Iterative Multi Fitter framework
-This package was written with the intention to speed up the process of fitting models to data. The mathematical model is
-expressed as a set of lambda functions which can have circular references to itself and other components. Pandas
-dataframes are used as an internal format and for mapping data to the lambdafunctions.
-A set of convenience functions is supplied to ease loading data, loading coefficients, plotting errors and more.
+# fimufit — Fast Iterative Multi Fitter
 
-Below an example lambdadict and lambdamap are shown.
-* In Lambdamap $ is used to assign coefficients, these will be modified with the fitting methods
-* Constants are indicated with a \* and are not modified.
+Fit a model written as plain equations to measured time series. Import CSV files from any source
+(data loggers, Home Assistant, KNMI weather, spreadsheets), line them up on one time axis, and let
+fimufit find the parameters that make the model follow the measurements. Comes with a step-by-step
+web interface and still works as a Python library.
+
+![The Fit step: fitted model over measured data](docs/screenshot-fit.png)
+
+## Start it
+
+Pick whichever suits you:
+
+| | How | Needs |
+|---|---|---|
+| **Ready-made app** | Download `fimufit-windows.zip` / `-macos` / `-linux` from [Releases](https://github.com/Kwabratseur/fimufit/releases), unzip, double-click `fimufit` | nothing |
+| **One-click from source** | Download this repository, double-click `start_fimufit_windows.bat` (Windows) or `start_fimufit.command` (macOS), or run `./start_fimufit.sh` (Linux). The first start installs everything. | Python 3.10+ |
+| **pip** | `pip install git+https://github.com/Kwabratseur/fimufit` then `fimufit-ui` | Python 3.10+ |
+| **Server / NAS** | `docker compose up -d`, open `http://<server>:8765` | Docker |
+
+The browser opens by itself. Projects are saved in `~/fimufit` (change with `--data` or `FIMUFIT_HOME`).
+New here? Click **Try it with example data** on the start page.
+
+To share on your network: `fimufit-ui --host 0.0.0.0` with `FIMUFIT_PASSWORD` set (the browser then asks
+for a password; any user name works). The Docker setup does this already.
+
+## The five steps
+
+1. **Data** — drop CSV files in. Separator, decimal comma, junk lines above the header, encoding and the
+   time column are detected; Home Assistant history exports (one row per change) are turned into columns;
+   KNMI `YYYYMMDD` + `HH` files are understood. Drag columns between rows to decide which file column feeds
+   which dataset column, rename rows to the names your model uses, click a column to convert units
+   (×0.1, W→kW, …). Everything is merged onto one regular time grid with per-column averaging, gap filling
+   (straight line, or hold-last-value for change-only logs) and meter-to-rate conversion. Download the
+   merged CSV if you only need that.
+2. **Model** — one equation per line, with a live dependency diagram and checks against your data.
+3. **Test** — run with starting guesses, drag sliders to see what each parameter does, choose how much
+   data is kept aside for testing.
+4. **Fit** — global search (differential evolution), least squares, Nelder–Mead, Powell, L-BFGS-B, the
+   original mufit Evolver or a grid search, with live progress, a stop button, a warning when a parameter
+   ends at the edge of its range, and a sensitivity curve per parameter.
+5. **Predict** — free-running simulation or *n*-steps-ahead forecasts on the test period, with error
+   figures; download the results, or export the whole project as a zip that includes a Python script.
+
+## Writing a model
 
 ```
-     lambdaMap = {"Qtr": ["Tobj","Tenv","$U"],
-                  "Qsol":["Psol"],
-                  "Qel":["Pe"],
-                  "dTobj":["Qtr","Qsol","Qel","dt","$C"],
-                  "Tobj":["Tobj","dTobj"]}
-
-     lambdaDict = {"Qtr": lambda Tobj, Tenv, U: (Tenv-Tobj)*0.001/ U,
-                   "Qsol": lambda Psol: Psol*0.001,
-                   "Qel": lambda Pe: Pe*0.001,
-                   "dTobj": lambda Qtr, Qsol, Qel, dt, C: (Qtr+Qsol+Qel)*dt/C,
-                   "Tobj": lambda Tobj, dTobj: Tobj + dTobj}
+# heat flows in kW, dt in seconds
+Qtr   = (Tenv - Tobj) * 0.001 / $U      # $U: fitted
+Qsol  = Psol * 0.001 * $gsol
+Qel   = Pe
+dTobj = (Qtr + Qsol + Qel) * dt / $C
+Tobj  = Tobj + dTobj                    # own name on the right = previous step: a state
 ```
 
-## Instantiate the class
- * prototype: `fmf = MultiFitter(lambdaMap=None,lambdaDict=None,verbose=0)`
+* `$name` is fitted, `*name` is a fixed constant you set, other names are data columns, `dt` or earlier equations.
+* Equations run top to bottom every step. The equation that has the same name as a data column (here `Tobj`)
+  is compared with the measurement.
+* `a if cond else b`, `min max abs exp log sqrt sin cos tanh clip step`, `pi`, `sigma_sb` are available.
+  Nothing else can be called, so models typed into a hosted instance cannot run arbitrary code.
 
-## Load Data
- * Profilegenerator is included and generates some dummy data `SimThis`
- * load data with `fmf.loadData(SimThis,initPredictors=True)`
- * loadData expects a pandas dataframe with column names as defined in lambdaMap
+## As a library
 
-## Possibly provide some constraints and run the model on the data
- * A dictionary with "name":[min,max]" values can be supplied to limit the search space
- * `SMap = {"U":[0.01,25.0],"C":[10,2000]}`
- * `error = fmf.BulkError([25.0,300],"Tobj")`
- * `errors = fmf.BulkEvolver("Tobj",constraints=SMap)`
- * `errorsscipy = fmf.scipyOptimize("Tobj",constraints=SMap)`
+```python
+from mufit import MultiFitter
 
-The BulkError method will return the accumulated error for the provided coefficients, where Tobj is the target
-predictor, for error calculation. The BulkEvolver method will return an array of arrays sorted from best to worst:
-[[error,c0,c1,c2,cn]] where c0,c1,cn are the coefficients in order.
-Errorsscipy will return the result of nelder-mead scipy solver. Constraints are optional.
+mf = MultiFitter(model=open("model.txt").read())   # or lambdaMap=..., lambdaDict=... as before
+mf.dt = 300
+mf.loadData(df)                                    # columns named like the model
+mf.loadConstants({"U": 0.1, "C": 1000, "gsol": 1})
+res = mf.fit("Tobj", method="differential_evolution",
+             bounds={"U": [0.005, 1], "C": [100, 2e4], "gsol": [0, 3]}, metric="rmse")
+sim = mf.run(err="Tobj")                           # free simulation: dict of arrays
+ahead = mf.run(err="Tobj", reset_every=12)         # 12-step-ahead prediction
+```
 
-## Analyze results
- * All mentioned methods already provide some form of error-coefficient feedback to make quick decisions.
- * with `fmf.plotError(All=True)` a 3-dimensional chart will be given for each parameter with index,error,coefficient as
-   axis.
- * with `fmf.loadConstants(constDict=dict)` a dictionary with "name":value pairs will be set for internal coefficients.
- * with `fmf.ArrayToConstants(array)` an array with ordered coefficients will be applied for future calculations.
- * with `fmf.resetIndex()` the index is reset to the beginning of the dataset
- * with `Simulation = fmf.simulate(fmf.dataLength,"Tobj")[-fmf.datalength:]` a fresh simulation will be stored, note
-   that this returns an array with [index,error,y,y-predicted,c0,c1,c2,cn...]
- * To plot this nicely plotly is suitable; make sure that the pandas plotting backend is set to plotly
-   * `pd.DataFrame(Simulation,columns=fmf.columns).plot()
+The original API (`Simulate`, `Evolver`, `BulkEvolver`, `BulkError`, `scipyOptimize`, `parameterSearchMap`,
+`AnalyzeErrors`, `plotError`, …) still works. `MultiFitter("name")` still stores the best constants in
+`name.json`; without a name nothing is written to disk.
+
+CSV cleaning is available on its own too: `mufit.dataprep.inspect`, `to_series` and `merge`.
+
+## Changes in 0.1.0
+
+* Tests pass again (`MultiFitter` no longer requires an `Instance` name), plus new tests that check a fit
+  recovers known parameters.
+* Much faster simulation: no `pd.concat` per step, no rebuilding dicts per argument, and fitting no longer
+  grows `self.error` / `SDF` without limit.
+* `scipyOptimize` passes bounds in the same order as the parameters, and `least_squares` now gets residuals
+  and correct bounds. It returns the `fit()` result dict.
+* `parameterSearchMap` simulates once per combination (was once per parameter per combination) and no longer
+  changes the dictionary you pass in.
+* No print on import; matplotlib and seaborn are no longer required (only `bulkglassfit.py` uses matplotlib).
+* `.gitignore` no longer hides `*.md`, `*.json`, `*.html` and `*.txt`, which would have dropped the UI files.
+
+## Development
+
+```
+pip install -e ".[test]"
+pytest
+python -m mufit.ui                       # UI from the working copy
+pyinstaller packaging/fimufit.spec       # standalone app in dist/fimufit
+```
+
+Pushing a tag `v*` builds the Windows/macOS/Linux apps and the Docker image (`.github/workflows/release.yml`).

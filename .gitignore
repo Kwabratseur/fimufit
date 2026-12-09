@@ -152,20 +152,15 @@ cython_debug/
 #.idea/
 
 
-*.csv
-*.png
-*.html
-*.zip
-*.json
-*.bat
-*__pycache__*
-*.ipynb
+# fimufit: files the library and UI write while you work
+Backup_constants.json*
+Mufit_Error_*.html
 *.pybackup
+/workspace/
 html/
 latex/
-fimufit/
-*.txt
-*.md
+# your own measurement data; the bundled examples are kept
+*.csv
 *.xlsx
-*.xlsx#
-*.metadata
+!mufit/sample_data/*
+!packaging/fimufit.spec

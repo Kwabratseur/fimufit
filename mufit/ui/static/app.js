@@ -1,0 +1,1141 @@
+/* fimufit web UI — plain JavaScript, no build step. Plotly is served locally from /vendor. */
+"use strict";
+
+// ------------------------------------------------------------------ tiny helpers
+// Let append/replaceChildren skip null/false, so optional parts can be written inline as `cond ? el : null`.
+for (const fn of ["append", "replaceChildren"]) {
+  const orig = Element.prototype[fn];
+  Element.prototype[fn] = function (...kids) { return orig.apply(this, kids.flat(Infinity).filter((k) => k != null && k !== false)); };
+}
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k === "class") el.className = v;
+    else if (k === "style" && typeof v === "object") Object.assign(el.style, v);
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "html") el.innerHTML = v;
+    else if (v === true) el.setAttribute(k, "");
+    else el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+async function api(method, url, body, isForm) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    if (isForm) opts.body = body;
+    else { opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json"; }
+  }
+  const res = await fetch(url, opts);
+  let data = null;
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) {
+    const err = new Error((data && data.detail) || `Request failed (${res.status})`);
+    err.line = data && data.line;
+    throw err;
+  }
+  return data;
+}
+
+function toast(msg, bad = false) {
+  const t = h("div", { class: "t" + (bad ? " bad" : "") }, msg);
+  $("#toast").append(t);
+  setTimeout(() => t.remove(), bad ? 6000 : 2800);
+}
+
+function debounce(fn, ms) {
+  let t;
+  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+}
+
+function fmt(v, digits = 4) {
+  if (v == null || Number.isNaN(v)) return "–";
+  const a = Math.abs(v);
+  if (a !== 0 && (a < 1e-3 || a >= 1e6)) return v.toExponential(2);
+  return Number(v.toPrecision(digits)).toString();
+}
+
+function fmtDuration(seconds) {
+  if (seconds < 120) return `${seconds} s`;
+  if (seconds < 7200) return `${+(seconds / 60).toFixed(1)} min`;
+  if (seconds < 172800) return `${+(seconds / 3600).toFixed(1)} h`;
+  return `${+(seconds / 86400).toFixed(1)} days`;
+}
+
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const PALETTE = ["#2F6FB2", "#C17C00", "#2E8B57", "#7A4FB0", "#0E8C8C", "#A3452F", "#5A6B78", "#B5367A"];
+const color = (i) => PALETTE[i % PALETTE.length];
+
+// ------------------------------------------------------------------ plotting
+function baseLayout(extra = {}) {
+  const ink = css("--ink"), grid = css("--rule-2"), sub = css("--ink-2");
+  return Object.assign({
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    font: { family: css("--font"), color: ink, size: 13 },
+    margin: { l: 56, r: 16, t: 12, b: 36 },
+    hovermode: "x unified",
+    legend: { orientation: "h", y: 1.02, yanchor: "bottom", x: 0, font: { color: sub } },
+    xaxis: { gridcolor: grid, zeroline: false, linecolor: grid },
+    yaxis: { gridcolor: grid, zeroline: false, linecolor: grid },
+  }, extra);
+}
+const PLOT_CFG = { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d"] };
+
+function draw(el, traces, layout) {
+  if (!window.Plotly) { setTimeout(() => draw(el, traces, layout), 100); return; }
+  [...el.children].forEach((c) => { if (!c.classList.contains("plot-container")) c.remove(); });
+  if (el._fullLayout && !el.querySelector(".plot-container")) Plotly.purge(el);  // container was cleared
+  Plotly.react(el, traces, baseLayout(layout), PLOT_CFG);
+}
+
+/** One panel per column, shared time axis (different units never share a y axis). */
+function drawStack(el, chart, columns, opts = {}) {
+  const n = columns.length;
+  if (!n) { el.replaceChildren(h("div", { class: "empty" }, "Nothing to show yet.")); return; }
+  const gap = 0.03, hEach = (1 - gap * (n - 1)) / n;
+  const traces = [], layout = { height: Math.max(260, 150 * n + 40), showlegend: false, margin: { l: 64, r: 16, t: 8, b: 30 } };
+  const grid = css("--rule-2");
+  columns.forEach((c, i) => {
+    const ax = i === 0 ? "" : String(i + 1);
+    traces.push({ x: chart.x, y: chart.series[c], name: c, type: "scattergl", mode: "lines",
+      line: { width: 1.4, color: opts.colors ? opts.colors[c] : color(i) }, xaxis: "x", yaxis: "y" + ax, connectgaps: false });
+    const top = 1 - i * (hEach + gap);
+    layout["yaxis" + ax] = { domain: [top - hEach, top], gridcolor: grid, zeroline: false,
+      title: { text: c, font: { size: 12 } }, automargin: true };
+  });
+  layout.xaxis = { gridcolor: grid, anchor: "y" + (n === 1 ? "" : n), showspikes: true, spikemode: "across", spikethickness: 1 };
+  draw(el, traces, layout);
+}
+
+// ------------------------------------------------------------------ state + routing
+const S = { project: null, info: null, summary: null, step: "data", job: null, pollTimer: null };
+const STEPS = ["data", "model", "test", "fit", "predict"];
+
+window.addEventListener("hashchange", route);
+document.addEventListener("DOMContentLoaded", async () => {
+  try { S.info = await api("GET", "/api/info"); } catch (e) { toast(e.message, true); }
+  $$("#rail li").forEach((li) => li.querySelector("button").addEventListener("click", () => go(li.dataset.step)));
+  $("#projectName").addEventListener("change", async (e) => {
+    S.project = await api("PATCH", `/api/projects/${S.project.id}`, { name: e.target.value.trim() || "Untitled project" });
+    toast("Project renamed");
+  });
+  route();
+});
+
+function go(step) { location.hash = `#/p/${S.project.id}/${step}`; }
+
+async function route() {
+  clearInterval(S.pollTimer);
+  const m = location.hash.match(/^#\/p\/([a-z0-9]+)(?:\/(\w+))?/);
+  if (!m) return renderHome();
+  if (!S.project || S.project.id !== m[1]) {
+    try { S.project = await api("GET", `/api/projects/${m[1]}`); S.summary = null; }
+    catch (e) { toast(e.message, true); location.hash = "#/"; return; }
+  }
+  S.step = STEPS.includes(m[2]) ? m[2] : "data";
+  chrome(true);
+  const main = $("#main");
+  main.replaceChildren();
+  ({ data: renderData, model: renderModel, test: renderTest, fit: renderFit, predict: renderPredict })[S.step](main);
+  main.focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+
+function chrome(inProject) {
+  $("#rail").hidden = !inProject;
+  $("#projectTitle").hidden = !inProject;
+  $("#topActions").hidden = !inProject;
+  if (!inProject) return;
+  $("#projectName").value = S.project.name;
+  $("#exportLink").href = `/api/projects/${S.project.id}/export`;
+  document.title = `${S.project.name} – fimufit`;
+  updateRail();
+}
+
+function updateRail() {
+  const p = S.project;
+  const done = {
+    data: !!p.merged,
+    model: !!(p.merged && p.model.target && Object.values(p.model.params || {}).every((v) => v.lo != null && v.hi != null)),
+    test: !!(p.model.tested || p.fit),
+    fit: !!p.fit,
+    predict: false,
+  };
+  $$("#rail li").forEach((li) => {
+    li.classList.toggle("active", li.dataset.step === S.step);
+    li.classList.toggle("done", done[li.dataset.step]);
+    li.querySelector("button").setAttribute("aria-current", li.dataset.step === S.step ? "step" : "false");
+  });
+}
+
+function stepHead(title, text, ...extra) {
+  return h("div", { class: "step-head" }, h("div", {}, h("h1", {}, title), h("p", { class: "muted" }, text)), h("div", { class: "spacer" }), ...extra);
+}
+
+function nextBar(hint, label, step, enabled = true) {
+  return h("div", { class: "next-bar" }, h("span", { class: "hint" }, hint || ""),
+    h("button", { disabled: !enabled, onclick: () => go(step) }, label));
+}
+
+// ------------------------------------------------------------------ home
+async function renderHome() {
+  chrome(false);
+  document.title = "fimufit";
+  S.project = null;
+  const main = $("#main");
+  const list = h("ul", { class: "project-list" }, h("li", { class: "loading" }, "Loading projects…"));
+  const nameInput = h("input", { placeholder: "e.g. Living room heating", "aria-label": "New project name", style: { minWidth: "18rem" } });
+  const importInput = h("input", { type: "file", accept: ".zip", hidden: true, onchange: async (e) => {
+    const fd = new FormData(); fd.append("file", e.target.files[0]);
+    try { const p = await api("POST", "/api/import", fd, true); location.hash = `#/p/${p.id}/data`; } catch (err) { toast(err.message, true); }
+  } });
+
+  main.replaceChildren(h("div", { class: "home" },
+    h("section", { class: "hero" },
+      h("div", {},
+        h("h1", {}, "Fit a model to your measurements"),
+        h("p", {}, "Drop in CSV exports from loggers, weather stations or Home Assistant. Line them up on one time axis, write your model as plain equations, and let fimufit find the parameters that make the model follow the data."),
+        h("div", { class: "start-row" },
+          h("button", { onclick: async () => {
+            const p = await api("POST", "/api/projects", { name: "Example: heated room", example: true });
+            location.hash = `#/p/${p.id}/data`;
+          } }, "Try it with example data"),
+        ),
+      ),
+      h("figure", { class: "hero-plot", style: { margin: 0 } }, heroSvg(),
+        h("figcaption", { class: "legend-inline" },
+          h("span", {}, h("i", { class: "swatch measured" }), "measured"),
+          h("span", {}, h("i", { class: "swatch model" }), "fitted model"))),
+    ),
+    h("section", { class: "panel" },
+      h("h2", {}, "Start a new project"),
+      h("form", { class: "row", onsubmit: async (e) => {
+        e.preventDefault();
+        const p = await api("POST", "/api/projects", { name: nameInput.value.trim() || "Untitled project" });
+        location.hash = `#/p/${p.id}/data`;
+      } }, nameInput, h("button", { type: "submit" }, "Create project"),
+        h("button", { type: "button", class: "ghost", onclick: () => importInput.click() }, "Open a project file (.zip)"), importInput)),
+    h("section", { class: "panel" }, h("h2", {}, "Your projects"), list),
+  ));
+  try {
+    const projects = await api("GET", "/api/projects");
+    list.replaceChildren(...(projects.length ? projects.map((p) => h("li", {},
+      h("a", { href: `#/p/${p.id}/${p.fitted ? "predict" : "data"}` }, p.name),
+      h("span", { class: "tag" }, `${p.files} file${p.files === 1 ? "" : "s"}`),
+      p.fitted ? h("span", { class: "tag ok" }, "fitted") : null,
+      h("span", { class: "spacer" }),
+      h("small", {}, p.updated ? new Date(p.updated * 1000).toLocaleString() : ""),
+      h("button", { class: "danger small", onclick: async () => {
+        if (!confirm(`Delete "${p.name}" and its uploaded files? This cannot be undone.`)) return;
+        await api("DELETE", `/api/projects/${p.id}`); renderHome();
+      } }, "Delete"))) : [h("li", { class: "muted" }, "No projects yet. Start one above, or try the example.")]));
+    if (S.info) list.after(h("p", { class: "muted", style: { marginTop: ".75rem", fontSize: ".85rem" } }, `Projects are saved in ${S.info.home}`));
+  } catch (e) { list.replaceChildren(h("li", {}, e.message)); }
+}
+
+function heroSvg() {
+  // measured points with noise, and the smooth model line through them
+  const W = 400, H = 300, pts = [], line = [];
+  for (let i = 0; i <= 60; i++) {
+    const x = 20 + i * 6, t = i / 60;
+    const y = 170 - 90 * Math.sin(t * 5.2) * Math.exp(-t * 0.9) - 40 * t;
+    line.push(`${x},${y.toFixed(1)}`);
+    if (i % 3 === 0) pts.push([x, y + Math.sin(i * 12.9898) * 9]);
+  }
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Measured points with a fitted model curve">
+    <g stroke="var(--rule-2)" stroke-width="1">${[60, 120, 180, 240].map((y) => `<line x1="10" x2="390" y1="${y}" y2="${y}"/>`).join("")}</g>
+    ${pts.map(([x, y]) => `<circle cx="${x}" cy="${y.toFixed(1)}" r="4" fill="var(--measured)"/>`).join("")}
+    <polyline points="${line.join(" ")}" fill="none" stroke="var(--model)" stroke-width="3" stroke-linecap="round"/>
+  </svg>`;
+  return h("div", { html: svg, style: { height: "calc(100% - 2rem)" } });
+}
+
+// ------------------------------------------------------------------ step 1: data
+function fileColor(p, fid) { return color(p.files.findIndex((f) => f.id === fid)); }
+
+function renderData(main) {
+  const p = S.project;
+  const input = h("input", { type: "file", multiple: true, accept: ".csv,.txt,.tsv,.dat", hidden: true, onchange: (e) => upload(e.target.files) });
+  const drop = h("div", { class: "dropzone", tabindex: "0", role: "button", onclick: () => input.click(),
+    onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } } },
+    h("strong", {}, "Drop CSV files here, or click to choose"),
+    h("span", { class: "muted" }, "Separators, decimal commas, extra header lines and date formats are detected for you."), input);
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); drop.classList.add("over"); } }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove("over")));
+  drop.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); upload(e.dataTransfer.files); } });
+
+  async function upload(files) {
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f);
+    drop.querySelector("strong").textContent = `Reading ${files.length} file${files.length > 1 ? "s" : ""}…`;
+    try {
+      const res = await api("POST", `/api/projects/${p.id}/files`, fd, true);
+      S.project = res.project;
+      toast(`Added ${res.added.length} file${res.added.length > 1 ? "s" : ""}`);
+      await autoMerge();
+      route();
+    } catch (e) { toast(e.message, true); route(); }
+  }
+
+  main.append(
+    stepHead("Data", "Add your CSV files, give each measured column the name your model will use, and merge everything onto one time grid."),
+    drop,
+    h("div", { style: { height: "1.25rem" } }),
+  );
+  if (!p.files.length) {
+    main.append(h("p", { class: "muted" }, "Tip: files can come from different sources and have different time steps; fimufit lines them up for you."));
+    return;
+  }
+  main.append(h("h2", {}, "Files"), ...p.files.map((f) => fileCard(f)));
+  main.append(mappingBoard());
+  main.append(mergePanel());
+  main.append(nextBar(p.merged ? `${p.merged.rows.toLocaleString()} rows, every ${fmtDuration(p.merged.interval)}` : "Merge the data to continue",
+    "Continue to Model", "model", !!p.merged));
+}
+
+function fileCard(f) {
+  const p = S.project, s = f.settings, t = f.time;
+  const facts = [];
+  facts.push({ ",": "comma separated", ";": "semicolon separated", "\t": "tab separated", "|": "pipe separated" }[s.delimiter] || `separator "${s.delimiter}"`);
+  if (s.decimal === ",") facts.push("decimal comma");
+  if (s.skiprows) facts.push(`${s.skiprows} header line${s.skiprows > 1 ? "s" : ""} skipped`);
+  if (s.layout === "long") facts.push(`one row per change (${s.long_key} / ${s.long_value}) → turned into columns`);
+  facts.push({ auto: `time from "${t.column}"${t.dayfirst ? " (day first)" : ""}`, knmi: `KNMI date + hour (${t.column} + ${t.column2})`,
+    unix_s: `Unix seconds in "${t.column}"`, unix_ms: `Unix milliseconds in "${t.column}"`, format: `time "${t.column}" as ${t.format}`,
+    row: "no time column: one row per interval" }[t.mode] || t.mode);
+  facts.push(`${f.rows.toLocaleString()} rows`);
+
+  const chartBox = h("div", { class: "plot short", hidden: true });
+  const chartBtn = h("button", { class: "ghost small", onclick: async () => {
+    if (!chartBox.hidden) { chartBox.hidden = true; chartBtn.textContent = "Show chart"; return; }
+    chartBox.hidden = false; chartBtn.textContent = "Hide chart";
+    chartBox.replaceChildren(h("div", { class: "loading" }, "Reading…"));
+    try {
+      const r = await api("GET", `/api/projects/${p.id}/files/${f.id}/chart`);
+      chartBox.replaceChildren();
+      const cols = Object.keys(r.chart.series);
+      if (!cols.length) chartBox.replaceChildren(h("div", { class: "empty" }, "No columns of this file are in use. Drag one into the dataset below."));
+      else drawStack(chartBox, r.chart, cols);
+    } catch (e) { chartBox.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+  } }, "Show chart");
+
+  const headers = f.headers || [];
+  const sel = (opts, val, attrs) => h("select", attrs, opts.map(([v, l]) => h("option", { value: v, selected: v === val }, l)));
+  const fDelim = sel([[",", "comma ,"], [";", "semicolon ;"], ["\t", "tab"], ["|", "pipe |"]], s.delimiter);
+  const fDec = sel([[".", "point 1.5"], [",", "comma 1,5"]], s.decimal);
+  const fSkip = h("input", { type: "number", min: 0, value: s.skiprows || 0, style: { width: "5rem" } });
+  const fLayout = sel([["wide", "one column per sensor"], ["long", "one row per reading (name + value columns)"]], s.layout);
+  const fKey = sel(headers.map((c) => [c, c]), s.long_key || "");
+  const fVal = sel(headers.map((c) => [c, c]), s.long_value || "");
+  const colOpts = [["", "(none)"], ...headers.map((c) => [c, c])];
+  const fMode = sel([["auto", "detect automatically"], ["format", "use a format I give"], ["knmi", "KNMI: date + hour (1-24)"],
+    ["unix_s", "Unix timestamp (seconds)"], ["unix_ms", "Unix timestamp (ms)"], ["row", "no time column: fixed interval"]], t.mode);
+  const fCol = sel(colOpts, t.column || ""), fCol2 = sel(colOpts, t.column2 || "");
+  const fDay = h("input", { type: "checkbox", checked: !!t.dayfirst });
+  const fFormat = h("input", { value: t.format || "", placeholder: "%d-%m-%Y %H:%M", style: { width: "11rem" } });
+  const fTz = h("input", { value: t.tz || "UTC", list: "tzlist", style: { width: "11rem" } });
+  const fShift = h("input", { type: "number", step: "0.25", value: t.shift_hours || 0, style: { width: "5rem" } });
+  const fStart = h("input", { type: "datetime-local", value: (t.start || "2000-01-01T00:00").slice(0, 16) });
+  const fInt = h("input", { type: "number", min: 1, value: t.interval || 60, style: { width: "6rem" } });
+
+  async function applyRead() {
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}/files/${f.id}`, { settings: { delimiter: fDelim.value, decimal: fDec.value,
+        skiprows: +fSkip.value, layout: fLayout.value, long_key: fKey.value || null, long_value: fVal.value || null } });
+      await autoMerge(); route(); toast("File re-read");
+    } catch (e) { toast(e.message, true); }
+  }
+  async function applyTime() {
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}/files/${f.id}`, { time: { mode: fMode.value, column: fCol.value || null,
+        column2: fCol2.value || null, dayfirst: fDay.checked, format: fFormat.value || null, tz: fTz.value || "UTC",
+        shift_hours: +fShift.value || 0, start: fStart.value, interval: +fInt.value } });
+      await autoMerge(); route(); toast("Time settings applied");
+    } catch (e) { toast(e.message, true); }
+  }
+  const timeCol = new Set([t.column, t.column2].filter(Boolean));
+
+  return h("article", { class: "file-card" },
+    h("header", {}, h("span", { class: "file-dot", style: { background: fileColor(p, f.id) } }), h("h3", {}, f.name),
+      h("div", { class: "facts" }, facts.map((x) => h("span", { class: "tag" }, x))),
+      h("div", { class: "actions" }, chartBtn,
+        h("button", { class: "danger small", onclick: async () => {
+          if (!confirm(`Remove ${f.name} from this project?`)) return;
+          S.project = await api("DELETE", `/api/projects/${p.id}/files/${f.id}`); await autoMerge(); route();
+        } }, "Remove"))),
+    h("div", { style: { padding: "0 .9rem" } }, chartBox),
+    h("details", {}, h("summary", {}, "Reading settings and preview"),
+      h("div", { class: "inner" },
+        h("div", { class: "row" },
+          h("label", { class: "field" }, h("span", {}, "Separator"), fDelim),
+          h("label", { class: "field" }, h("span", {}, "Decimal mark"), fDec),
+          h("label", { class: "field" }, h("span", {}, "Lines to skip before the header"), fSkip),
+          h("label", { class: "field" }, h("span", {}, "Layout"), fLayout),
+          fLayout.value === "long" ? [h("label", { class: "field" }, h("span", {}, "Name column"), fKey), h("label", { class: "field" }, h("span", {}, "Value column"), fVal)] : null,
+          h("button", { class: "ghost", onclick: applyRead }, "Re-read file")),
+        h("h4", { style: { margin: "1rem 0 .4rem" } }, "Time"),
+        h("div", { class: "row" },
+          h("label", { class: "field" }, h("span", {}, "How time is written"), fMode),
+          h("label", { class: "field" }, h("span", {}, "Time column"), fCol),
+          h("label", { class: "field" }, h("span", {}, "Second column (date + time, hour)"), fCol2),
+          h("label", { class: "field" }, h("span", {}, "Format"), fFormat),
+          h("label", { class: "field" }, h("span", {}, "Day before month"), fDay),
+          h("label", { class: "field" }, h("span", {}, "Time zone of the file"), fTz),
+          h("label", { class: "field" }, h("span", {}, "Shift (hours)"), fShift),
+          fMode.value === "row" ? [h("label", { class: "field" }, h("span", {}, "Start"), fStart), h("label", { class: "field" }, h("span", {}, "Seconds per row"), fInt)] : null,
+          h("button", { class: "ghost", onclick: applyTime }, "Apply time settings")),
+        h("datalist", { id: "tzlist" }, ["UTC", "Europe/Amsterdam", "Europe/London", "Europe/Berlin", "America/New_York", "America/Los_Angeles", "Asia/Tokyo"].map((z) => h("option", { value: z }))),
+        h("p", { class: "muted", style: { fontSize: ".85rem", marginTop: ".5rem" } }, "Format codes: %Y year, %m month, %d day, %H hour, %M minute, %S second. Everything is converted to UTC so files from different sources line up."),
+        h("div", { class: "table-scroll" }, h("table", { class: "data preview-table" },
+          h("thead", {}, h("tr", {}, headers.map((c) => h("th", { class: timeCol.has(c) ? "time" : "" }, c)))),
+          h("tbody", {}, (f.preview || []).map((r) => h("tr", {}, r.map((v) => h("td", {}, v)))))))
+      )));
+}
+
+// ---- mapping board: drag file columns onto dataset columns
+function mappingBoard() {
+  const p = S.project;
+  const opts = S.info || { aggs: ["mean"], fills: ["interpolate"], transforms: ["none"] };
+  const byTarget = {};
+  const unused = [];
+  for (const f of p.files) {
+    for (const c of f.columns) {
+      const m = f.mapping[c.name] || {};
+      const item = { f, c, m };
+      if (m.target) (byTarget[m.target] = byTarget[m.target] || []).push(item);
+      else unused.push(item);
+    }
+  }
+
+  function chip({ f, c, m }) {
+    const factor = (m.scale && +m.scale !== 1) || (m.offset && +m.offset !== 0)
+      ? `×${fmt(+m.scale || 1, 3)}${+m.offset ? (m.offset > 0 ? "+" : "") + fmt(+m.offset, 3) : ""}` : null;
+    const el = h("button", { class: "chip" + (c.numeric ? "" : " text"), draggable: "true", type: "button",
+      title: `${c.name} from ${f.name}. Drag to a dataset column, or click for options.`,
+      onclick: (e) => chipPopover(e.currentTarget, f, c, m) },
+      h("span", { class: "grip" }), h("span", { class: "file-dot", style: { background: fileColor(p, f.id), width: ".55rem", height: ".55rem" } }),
+      h("span", { class: "name" }, c.name), c.sample && c.sample[0] ? h("span", { class: "sample" }, c.sample[0]) : null,
+      factor ? h("span", { class: "factor" }, factor) : null);
+    el.addEventListener("dragstart", (e) => {
+      e.dataTransfer.setData("application/x-fimufit-col", JSON.stringify({ fid: f.id, col: c.name }));
+      e.dataTransfer.effectAllowed = "move"; el.classList.add("dragging");
+    });
+    el.addEventListener("dragend", () => el.classList.remove("dragging"));
+    return el;
+  }
+
+  function dropTarget(el, onCol, onTarget) {
+    el.addEventListener("dragover", (e) => {
+      const types = e.dataTransfer.types;
+      if (types.includes("application/x-fimufit-col") || (onTarget && types.includes("application/x-fimufit-target"))) {
+        e.preventDefault(); el.classList.add("over");
+      }
+    });
+    el.addEventListener("dragleave", (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("over"); });
+    el.addEventListener("drop", (e) => {
+      el.classList.remove("over");
+      const col = e.dataTransfer.getData("application/x-fimufit-col");
+      const tgt = e.dataTransfer.getData("application/x-fimufit-target");
+      if (col) { e.preventDefault(); onCol(JSON.parse(col)); }
+      else if (tgt && onTarget) { e.preventDefault(); onTarget(tgt); }
+    });
+  }
+
+  const rows = p.order.map((name) => {
+    const cfg = p.targets[name] || {};
+    const sel = (key, list, labels) => h("select", { "aria-label": `${key} for ${name}`, title: labels.title,
+      onchange: (e) => setTarget(name, { [key]: e.target.value }) },
+      list.map((v) => h("option", { value: v, selected: (cfg[key] || list[0]) === v }, labels[v] || v)));
+    const row = h("div", { class: "target", "data-name": name },
+      h("span", { class: "handle", draggable: "true", title: "Drag to reorder", "aria-hidden": "true" }),
+      h("input", { class: "tname", value: name, "aria-label": "Column name", spellcheck: "false",
+        onchange: async (e) => {
+          const nv = e.target.value.trim();
+          if (!nv || nv === name) return;
+          try { S.project = await api("PATCH", `/api/projects/${p.id}`, { renames: { [name]: nv } }); await autoMerge(); route(); }
+          catch (err) { toast(err.message, true); e.target.value = name; }
+        } }),
+      h("div", { class: "chips" }, (byTarget[name] || []).map(chip)),
+      h("div", { class: "opts" },
+        sel("agg", opts.aggs, { title: "How to combine several readings in one time step", mean: "average", sum: "sum", last: "last", first: "first", max: "max", min: "min", median: "median" }),
+        sel("fill", opts.fills, { title: "How to fill gaps", interpolate: "fill: straight line", ffill: "fill: hold last value (no limit)", none: "leave gaps" }),
+        sel("transform", opts.transforms, { title: "For cumulative meters (kWh counters)", none: "as is", diff: "meter → per step", rate: "meter → per second" })));
+    const handle = row.querySelector(".handle");
+    handle.addEventListener("dragstart", (e) => {
+      e.dataTransfer.setData("application/x-fimufit-target", name); e.dataTransfer.setDragImage(row, 20, 20); row.classList.add("dragging");
+    });
+    handle.addEventListener("dragend", () => row.classList.remove("dragging"));
+    dropTarget(row, ({ fid, col }) => mapCol(fid, col, name), (moved) => {
+      if (moved === name) return;
+      const order = p.order.filter((t) => t !== moved);
+      order.splice(order.indexOf(name), 0, moved);
+      saveProject({ order });
+    });
+    return row;
+  });
+
+  const newZone = h("div", { class: "new-target" }, "Drop a column here to add it to the dataset under its own name");
+  dropTarget(newZone, ({ fid, col }) => {
+    let base = col.split("(")[0].replace(/\W+/g, "_").replace(/^_+|_+$/g, "") || "column";
+    if (/^\d/.test(base)) base = "c_" + base;
+    // the column's current row does not count as taken if this column is its only source
+    const cur = p.files.find((f) => f.id === fid).mapping[col].target;
+    const taken = (n) => p.targets[n] && !(n === cur && (byTarget[n] || []).length === 1);
+    let name = base, i = 2;
+    while (taken(name)) name = `${base}_${i++}`;
+    mapCol(fid, col, name);
+  });
+  const unusedZone = h("div", { class: "unused" }, h("strong", {}, "Not used"),
+    h("span", { class: "muted" }, " — drop columns here to leave them out"), h("div", { class: "chips" }, unused.map(chip)));
+  dropTarget(unusedZone, ({ fid, col }) => mapCol(fid, col, null));
+
+  return h("section", { class: "panel" },
+    h("h2", {}, "Dataset columns"),
+    h("p", { class: "muted" }, "Each row is one column of the merged dataset. Drag the file columns (left of each row's name) between rows: two files that measured the same thing can feed one column. Click a column chip to convert units, e.g. ×0.1 for KNMI temperatures in tenths of a degree. Rename a row to the name your model uses."),
+    h("div", { class: "targets" }, rows, newZone),
+    unusedZone);
+
+  async function mapCol(fid, col, target) {
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}/files/${fid}`, { mapping: { [col]: { target } } });
+      if (target && !S.project.order.includes(target)) S.project.order.push(target);
+      await autoMerge(); route();
+    } catch (e) { toast(e.message, true); }
+  }
+  async function setTarget(name, patch) {
+    const targets = { ...p.targets, [name]: { ...p.targets[name], ...patch } };
+    await saveProject({ targets });
+  }
+  async function saveProject(patch) {
+    try { S.project = await api("PATCH", `/api/projects/${p.id}`, patch); await autoMerge(); route(); }
+    catch (e) { toast(e.message, true); }
+  }
+}
+
+function chipPopover(anchor, f, c, m) {
+  $$(".popover").forEach((x) => x.remove());
+  const p = S.project;
+  const targetSel = h("select", {}, h("option", { value: "" }, "Not used"),
+    p.order.map((t) => h("option", { value: t, selected: m.target === t }, t)), h("option", { value: "__new" }, "New column…"));
+  const newName = h("input", { placeholder: "new column name", hidden: true });
+  targetSel.addEventListener("change", () => { newName.hidden = targetSel.value !== "__new"; if (!newName.hidden) newName.focus(); });
+  const scale = h("input", { type: "number", step: "any", value: m.scale ?? 1 });
+  const offset = h("input", { type: "number", step: "any", value: m.offset ?? 0 });
+  const close = () => { pop.remove(); document.removeEventListener("keydown", esc); anchor.focus(); };
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const pop = h("div", { class: "popover", role: "dialog", "aria-label": `Options for ${c.name}` },
+    h("h4", {}, c.name), h("p", { class: "muted", style: { fontSize: ".85rem" } }, `from ${f.name}; e.g. ${(c.sample || []).join(", ")}`),
+    h("label", { class: "field" }, h("span", {}, "Dataset column"), targetSel), newName,
+    h("div", { class: "row", style: { marginTop: ".6rem" } },
+      h("label", { class: "field" }, h("span", {}, "Multiply by"), scale),
+      h("label", { class: "field" }, h("span", {}, "Then add"), offset)),
+    h("p", { class: "muted", style: { fontSize: ".8rem" } }, "Examples: W → kW ×0.001, tenths of °C ×0.1, °F → °C ×0.5556 then add −17.78, J/cm² per hour → W/m² ×2.778."),
+    h("div", { class: "row" }, h("button", { onclick: async () => {
+      const target = targetSel.value === "__new" ? newName.value.trim() : targetSel.value || null;
+      try {
+        S.project = await api("PATCH", `/api/projects/${p.id}/files/${f.id}`, { mapping: { [c.name]: { target, scale: +scale.value || 1, offset: +offset.value || 0 } } });
+        close(); await autoMerge(); route();
+      } catch (e) { toast(e.message, true); }
+    } }, "Apply"), h("button", { class: "ghost", onclick: close }, "Cancel")));
+  document.body.append(pop);
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.min(r.left, innerWidth - pop.offsetWidth - 12) + "px";
+  pop.style.top = (r.bottom + pop.offsetHeight + 8 < innerHeight ? r.bottom + 6 : Math.max(8, r.top - pop.offsetHeight - 6)) + "px";
+  targetSel.focus();
+  setTimeout(() => document.addEventListener("keydown", esc), 0);
+  setTimeout(() => document.addEventListener("pointerdown", function out(e) {
+    if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener("pointerdown", out); }
+  }), 0);
+}
+
+async function autoMerge() {
+  const p = S.project;
+  if (!p.files.length || !p.order.length) return;
+  try { const r = await api("POST", `/api/projects/${p.id}/merge`); S.project = r.project; S.merged = r; }
+  catch (e) { S.merged = { error: e.message }; }
+}
+
+function mergePanel() {
+  const p = S.project, mc = p.merge || {};
+  const chartBox = h("div", { class: "plot tall" }, h("div", { class: "loading" }, "Merging…"));
+  const statsBox = h("div", { class: "table-scroll" });
+  const intervals = [["", `Automatic${p.merged ? ` (${fmtDuration(p.merged.interval)})` : ""}`], ["60", "1 minute"], ["300", "5 minutes"],
+    ["600", "10 minutes"], ["900", "15 minutes"], ["1800", "30 minutes"], ["3600", "1 hour"], ["86400", "1 day"]];
+  const fInt = h("select", {}, intervals.map(([v, l]) => h("option", { value: v, selected: String(mc.interval || "") === v }, l)));
+  const fGap = h("input", { type: "number", min: 0, value: mc.gap_limit ?? 12, style: { width: "6rem" } });
+  const fStart = h("input", { type: "datetime-local", value: (mc.start || "").replace(" ", "T").slice(0, 16) });
+  const fEnd = h("input", { type: "datetime-local", value: (mc.end || "").replace(" ", "T").slice(0, 16) });
+  const apply = async () => {
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}`, { merge: { interval: fInt.value ? +fInt.value : null,
+        gap_limit: +fGap.value, start: fStart.value || null, end: fEnd.value || null } });
+      await autoMerge(); route();
+    } catch (e) { toast(e.message, true); }
+  };
+  [fInt, fGap, fStart, fEnd].forEach((el) => el.addEventListener("change", apply));
+
+  const show = (r) => {
+    if (r.error) { chartBox.replaceChildren(h("div", { class: "note bad" }, r.error)); return; }
+    chartBox.replaceChildren();
+    drawStack(chartBox, r.chart, Object.keys(r.chart.series));
+    statsBox.replaceChildren(h("table", { class: "data" },
+      h("thead", {}, h("tr", {}, ["Column", "Filled", "Min", "Mean", "Max"].map((x, i) => h("th", { class: i > 1 ? "num" : "" }, x)))),
+      h("tbody", {}, r.stats.map((s) => h("tr", {},
+        h("td", {}, h("code", {}, s.name)),
+        h("td", {}, h("span", { class: "coverage" }, h("i", { style: { width: `${(s.coverage * 100).toFixed(0)}%` } })), `${(s.coverage * 100).toFixed(0)}%`),
+        h("td", { class: "num" }, fmt(s.min)), h("td", { class: "num" }, fmt(s.mean)), h("td", { class: "num" }, fmt(s.max)))))));
+    const low = r.stats.filter((s) => s.coverage < 0.8);
+    if (low.length) statsBox.append(h("div", { class: "note warn" }, `Large gaps in ${low.map((s) => s.name).join(", ")}. Gaps longer than the fill limit stay empty; the model only uses the stretch where all its inputs have values.`));
+  };
+  if (S.merged && !S.merged.error && S.merged.project && S.merged.project.id === p.id) setTimeout(() => show(S.merged));
+  else if (p.merged) api("GET", `/api/projects/${p.id}/merged`).then((r) => { S.merged = r; show(r); }).catch((e) => show({ error: e.message }));
+  else if (S.merged && S.merged.error) setTimeout(() => show(S.merged));
+  else chartBox.replaceChildren(h("div", { class: "empty" }, "Map at least one column to see the merged data."));
+
+  return h("section", { class: "panel" },
+    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, "Merged data"), h("span", { class: "spacer" }),
+      p.merged ? h("a", { class: "button ghost small", href: `/api/projects/${p.id}/merged.csv` }, "Download merged CSV") : null),
+    p.merged ? h("p", { class: "muted" }, `${new Date(p.merged.start + "Z").toUTCString().slice(5, 22)} to ${new Date(p.merged.end + "Z").toUTCString().slice(5, 22)} UTC · ${p.merged.rows.toLocaleString()} rows`) : null,
+    h("div", { class: "row", style: { marginBottom: "1rem" } },
+      h("label", { class: "field" }, h("span", {}, "Time step"), fInt),
+      h("label", { class: "field" }, h("span", {}, "Fill gaps up to (steps)"), fGap),
+      h("label", { class: "field" }, h("span", {}, "From (UTC)"), fStart),
+      h("label", { class: "field" }, h("span", {}, "Until (UTC)"), fEnd)),
+    chartBox, statsBox);
+}
+
+// ------------------------------------------------------------------ step 2: model
+const TEMPLATES = {
+  "Heated room (thermal RC)": `# Single-zone room: one temperature, one heat capacity
+# $ = fit this parameter, * = fixed constant, other names = data columns
+# dt is the time step in seconds
+Qtr   = (Tenv - Tobj) * 0.001 / $U      # heat loss to outside (kW)
+Qsol  = Psol * 0.001 * $gsol            # solar gain (kW)
+Qel   = Pe                              # heater power (kW)
+dTobj = (Qtr + Qsol + Qel) * dt / $C    # temperature change this step
+Tobj  = Tobj + dTobj                    # state: previous value + change
+`,
+  "Straight line y = a·x + b": `# Static fit: no state, every row stands on its own
+y = $a * x + $b
+`,
+  "First-order lag (sensor, tank)": `# Output follows the input with time constant tau
+y = y + (u * $gain - y) * (1 - exp(-dt / $tau))
+`,
+  "Two-node building (air + mass)": `# Air node and a heavy thermal-mass node
+Qam  = (Tmass - Tair) * $Hm             # mass to air (kW)
+Qout = (Tenv - Tair) * $Hout            # air to outside (kW)
+Tmass = Tmass - Qam * dt / $Cm
+Tair  = Tair + (Qam + Qout + Pe + Psol * $gsol * 0.001) * dt / $Ca
+`,
+};
+
+function renderModel(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Model", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const cols = p.merged.columns;
+  const ta = h("textarea", { class: "code", spellcheck: "false", "aria-label": "Model equations", rows: 14 }, p.model.text);
+  const gutter = h("div", { class: "gutter", "aria-hidden": "true" });
+  const status = h("div", {});
+  const paramsBox = h("div", {});
+  const diagramBox = h("div", { class: "diagram" });
+  let errLine = null;
+  const syncGutter = () => {
+    const n = ta.value.split("\n").length;
+    gutter.replaceChildren(...Array.from({ length: n }, (_, i) => h("div", { class: i + 1 === errLine ? "err" : "" }, i + 1)));
+    gutter.scrollTop = ta.scrollTop;
+  };
+  ta.addEventListener("scroll", () => { gutter.scrollTop = ta.scrollTop; });
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Tab" && !e.shiftKey) { e.preventDefault(); document.execCommand ? document.execCommand("insertText", false, "    ") : null; }
+  });
+  const check = debounce(async () => {
+    try {
+      const s = await api("POST", `/api/projects/${p.id}/model/check`, { text: ta.value });
+      errLine = null; S.summary = s; S.project.model.text = ta.value;
+      S.project = await api("GET", `/api/projects/${p.id}`);
+      showSummary(s);
+    } catch (e) {
+      errLine = e.line || null;
+      status.replaceChildren(h("div", { class: "note bad" }, e.message));
+    }
+    syncGutter(); updateRail();
+  }, 450);
+  ta.addEventListener("input", () => { syncGutter(); check(); });
+
+  const tmplSel = h("select", { "aria-label": "Start from a template", onchange: (e) => {
+    if (!e.target.value) return;
+    if (ta.value.trim() && !confirm("Replace the current model with this template?")) { e.target.value = ""; return; }
+    ta.value = TEMPLATES[e.target.value]; e.target.value = ""; syncGutter(); check();
+  } }, h("option", { value: "" }, "Start from a template…"), Object.keys(TEMPLATES).map((k) => h("option", { value: k }, k)));
+
+  main.append(
+    stepHead("Model", "Write one equation per line. They run top to bottom, once per time step.", tmplSel),
+    h("div", { class: "grid2", style: { gridTemplateColumns: "minmax(0, 1.7fr) minmax(260px, 1fr)" } },
+      h("div", {}, h("div", { class: "editor-wrap" }, gutter, ta), status),
+      h("aside", { class: "panel cheats" },
+        h("h3", {}, "How to write it"),
+        h("dl", {},
+          h("dt", {}, "name = expression"), h("dd", {}, "Calculates a value every step. Later lines can use it."),
+          h("dt", {}, "$U"), h("dd", {}, "A parameter to fit. fimufit searches for its best value."),
+          h("dt", {}, "*k"), h("dd", {}, "A fixed constant you set yourself."),
+          h("dt", {}, "Tobj = Tobj + dTobj"), h("dd", {}, "Using its own name on the right means the value from the previous step: this is how states (temperatures, levels) are written."),
+          h("dt", {}, "dt"), h("dd", {}, `Time step in seconds (${p.merged.interval} for this data).`),
+          h("dt", {}, "a if x > 0 else b"), h("dd", {}, "Conditions, e.g. heating on or off."),
+          h("dt", {}, "exp log sqrt min max abs clip"), h("dd", {}, "Available functions, plus sin, cos, tanh, pi, sigma_sb."),
+        ),
+        h("h3", { style: { marginTop: "1rem" } }, "Your data columns"),
+        h("div", { class: "chips" }, cols.map((c) => h("button", { class: "chip", type: "button", title: "Insert at cursor", onclick: () => {
+          ta.setRangeText(c, ta.selectionStart, ta.selectionEnd, "end"); ta.focus(); syncGutter(); check();
+        } }, h("span", { class: "name mono" }, c)))))),
+    h("section", { class: "panel" }, h("h2", {}, "How the model is wired"), diagramBox),
+    paramsBox,
+    nextBar("", "Continue to Test", "test"),
+  );
+  syncGutter();
+  check();
+
+  function showSummary(s) {
+    const notes = [];
+    if (!s.warnings.length) notes.push(h("div", { class: "note good" }, `The model reads ${s.info.inputs.filter((x) => x !== "dt").join(", ") || "no data columns"} and is compared with the measured ${s.target}.`));
+    s.warnings.forEach((w) => notes.push(h("div", { class: "note warn" }, w)));
+    status.replaceChildren(...notes);
+    diagramBox.replaceChildren(modelDiagram(s));
+    paramsBox.replaceChildren(paramPanel(s));
+  }
+}
+
+function paramPanel(s) {
+  const p = S.project;
+  const targetSel = h("select", { onchange: async (e) => {
+    S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { target: e.target.value } }); updateRail();
+  } }, s.targets.map((t) => h("option", { value: t, selected: t === (p.model.target || s.target) }, t)));
+  const save = debounce(async () => {
+    S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params: S.project.model.params, fixed: S.project.model.fixed, initial: S.project.model.initial } });
+    updateRail();
+  }, 400);
+  const num = (obj, key, ph) => h("input", { type: "number", step: "any", value: obj[key] ?? "", placeholder: ph || "",
+    onchange: (e) => { obj[key] = e.target.value === "" ? null : +e.target.value; save(); } });
+  const params = p.model.params;
+  Object.keys(s.params).forEach((k) => { params[k] = params[k] || { ...s.params[k] }; });
+  const fixed = p.model.fixed = p.model.fixed || {};
+  const initial = p.model.initial = p.model.initial || {};
+  return h("section", { class: "panel param-table" },
+    h("h2", {}, "Parameters"),
+    s.targets.length ? h("label", { class: "field", style: { maxWidth: "24rem", marginBottom: "1rem" } },
+      h("span", {}, "Make the model match this measured column"), targetSel) : null,
+    Object.keys(s.params).length ? [
+      h("p", { class: "muted" }, "Give each parameter a starting guess and the range where its real value must lie. A wide but physically sensible range works best."),
+      h("div", { class: "table-scroll" }, h("table", { class: "data" },
+        h("thead", {}, h("tr", {}, h("th", {}, "Parameter"), h("th", {}, "Starting guess"), h("th", {}, "Lowest"), h("th", {}, "Highest"), h("th", {}, "Fit it"))),
+        h("tbody", {}, Object.keys(s.params).map((k) => h("tr", {},
+          h("td", {}, h("code", {}, "$" + k)), h("td", {}, num(params[k], "value")), h("td", {}, num(params[k], "lo", "min")),
+          h("td", {}, num(params[k], "hi", "max")),
+          h("td", {}, h("input", { type: "checkbox", checked: params[k].fit !== false, "aria-label": `Fit ${k}`,
+            onchange: (e) => { params[k].fit = e.target.checked; save(); } }))))))),
+    ] : h("p", { class: "muted" }, "No $parameters in the model yet. Mark the values you want fitted with $, e.g. $U."),
+    Object.keys(s.fixed).length ? [h("h3", { style: { marginTop: "1rem" } }, "Fixed constants"),
+      h("div", { class: "row" }, Object.keys(s.fixed).map((k) => h("label", { class: "field" }, h("span", {}, "*" + k),
+        (fixed[k] = fixed[k] ?? s.fixed[k], num(fixed, k)))))] : null,
+    s.no_initial.length ? [h("h3", { style: { marginTop: "1rem" } }, "Starting values"),
+      h("p", { class: "muted" }, "These states are not in your data, so the model needs a value to start from."),
+      h("div", { class: "row" }, s.no_initial.map((k) => h("label", { class: "field" }, h("span", {}, k), num(initial, k, "1.0"))))] : null);
+}
+
+function modelDiagram(s) {
+  // layered layout: data inputs | equations by dependency depth; states loop back on themselves
+  const outputs = s.info.outputs, inputs = s.info.inputs.filter((x) => x !== "dt");
+  const deps = {};
+  outputs.forEach((o) => { deps[o] = []; });
+  const line = (n) => outputs.indexOf(n);
+  const forward = (a, b) => !outputs.includes(a) || line(a) < line(b);
+  s.edges.forEach(([a, b]) => { if (a !== b && forward(a, b) && !s.info.fit.includes(a) && !s.info.fixed.includes(a) && a !== "dt") deps[b].push(a); });
+  const depth = {};
+  inputs.forEach((i) => { depth[i] = 0; });
+  const d = (o, seen = new Set()) => {
+    if (depth[o] != null) return depth[o];
+    if (seen.has(o)) return 1;
+    seen.add(o);
+    depth[o] = 1 + Math.max(0, ...deps[o].map((x) => (outputs.includes(x) ? d(x, seen) : 0)));
+    return depth[o];
+  };
+  outputs.forEach((o) => d(o));
+  const layers = {};
+  [...inputs, ...outputs].forEach((n) => { (layers[depth[n]] = layers[depth[n]] || []).push(n); });
+  const L = Object.keys(layers).map(Number).sort((a, b) => a - b);
+  const colW = 170, rowH = 58, boxW = 132, boxH = 34;
+  const maxRows = Math.max(...L.map((l) => layers[l].length));
+  const W = L.length * colW + 20, H = maxRows * rowH + 40;
+  const pos = {};
+  L.forEach((l, ci) => layers[l].forEach((n, ri) => {
+    const off = (maxRows - layers[l].length) * rowH / 2;
+    pos[n] = { x: 10 + ci * colW, y: 20 + off + ri * rowH };
+  }));
+  const params = {};
+  s.edges.forEach(([a, b]) => { if (s.info.fit.includes(a) || s.info.fixed.includes(a)) (params[b] = params[b] || []).push((s.info.fit.includes(a) ? "$" : "*") + a); });
+  let edges = "", nodes = "";
+  s.edges.forEach(([a, b]) => {
+    if (!pos[a] || !pos[b]) return;
+    if (a === b) {
+      const { x, y } = pos[a];
+      edges += `<path d="M${x + boxW - 20},${y} c0,-16 28,-16 28,0 l0,8" fill="none" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#arr)"/>`;
+      return;
+    }
+    const A = pos[a], B = pos[b];
+    const x1 = A.x + boxW, y1 = A.y + boxH / 2, x2 = B.x, y2 = B.y + boxH / 2;
+    const back = !forward(a, b) || x2 <= x1;
+    edges += back
+      ? `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${B.y + boxH}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr)"/>`
+      : `<path d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2 - 2},${y2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#arr)"/>`;
+  });
+  const esc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  [...inputs, ...outputs].forEach((n) => {
+    const { x, y } = pos[n];
+    const isIn = inputs.includes(n), isTarget = n === s.target, isState = s.info.states.includes(n);
+    const stroke = isIn ? "var(--measured)" : isTarget ? "var(--model)" : "var(--ink-2)";
+    nodes += `<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="${isIn ? 17 : 4}" fill="var(--sheet)" stroke="${stroke}" stroke-width="${isTarget ? 2.5 : 1.5}"/>`;
+    nodes += `<text x="${x + boxW / 2}" y="${y + boxH / 2 + 4}" text-anchor="middle" font-weight="${isTarget || isState ? 700 : 400}">${esc(n)}</text>`;
+    if (params[n]) nodes += `<text x="${x + boxW / 2}" y="${y + boxH + 13}" text-anchor="middle" style="fill:var(--model);font-size:11px">${esc(params[n].join(" "))}</text>`;
+  });
+  const svg = `<svg viewBox="0 0 ${W} ${H}" style="max-height:${H}px" role="img" aria-label="Model dependency diagram">
+    <defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
+    ${edges}${nodes}</svg>`;
+  return h("div", {}, h("div", { html: svg }), h("p", { class: "legend-inline" },
+    h("span", {}, h("i", { class: "swatch", style: { background: "var(--measured)", height: ".55rem", borderRadius: "99px" } }), "data column"),
+    h("span", {}, h("i", { class: "swatch", style: { background: "var(--ink-2)", height: ".55rem" } }), "equation"),
+    h("span", {}, h("i", { class: "swatch", style: { background: "var(--model)", height: ".55rem" } }), "compared with measurements"),
+    h("span", {}, "↻ uses its previous value (state)")));
+}
+
+// ------------------------------------------------------------------ shared: simulation chart
+function drawSim(el, r, opts = {}) {
+  const c = r.chart, tgt = r.target, split = r.split_time;
+  const traces = [
+    { x: c.x, y: c.series.__measured, name: `measured ${tgt}`, type: "scattergl", mode: "markers", marker: { size: 3.5, color: css("--measured") }, yaxis: "y" },
+    { x: c.x, y: c.series[tgt], name: `model ${tgt}`, type: "scattergl", mode: "lines", line: { width: 2.2, color: css("--model") }, yaxis: "y" },
+    { x: c.x, y: c.series.__residual, name: "measured − model", type: "scattergl", mode: "lines", line: { width: 1, color: css("--ink-2") }, yaxis: "y2" },
+  ];
+  if (opts.compare) traces.splice(1, 0, { x: opts.compare.chart.x, y: opts.compare.chart.series[tgt], name: "before fit",
+    type: "scattergl", mode: "lines", line: { width: 1.4, color: css("--ink-3"), dash: "dot" }, yaxis: "y" });
+  const shapes = [];
+  if (split && (opts.showSplit ?? true)) {
+    shapes.push({ type: "rect", xref: "x", yref: "paper", x0: split, x1: c.x[c.x.length - 1], y0: 0, y1: 1, fillcolor: css("--measured"), opacity: 0.06, line: { width: 0 } });
+    shapes.push({ type: "line", xref: "x", yref: "paper", x0: split, x1: split, y0: 0, y1: 1, line: { color: css("--ink-3"), width: 1, dash: "dot" } });
+  }
+  const grid = css("--rule-2");
+  draw(el, traces, {
+    height: 480, shapes,
+    annotations: split && (opts.showSplit ?? true) ? [{ x: split, y: 1, xref: "x", yref: "paper", text: "  test period →", showarrow: false, xanchor: "left", yanchor: "top", font: { color: css("--ink-2"), size: 12 } }] : [],
+    yaxis: { domain: [0.32, 1], gridcolor: grid, zeroline: false, title: { text: tgt } },
+    yaxis2: { domain: [0, 0.24], gridcolor: grid, zeroline: true, zerolinecolor: css("--rule"), title: { text: "error" } },
+    xaxis: { gridcolor: grid, anchor: "y2" },
+  });
+}
+
+function metricCards(m, label = "") {
+  const card = (val, name, cls = "") => h("div", { class: "metric " + cls }, h("b", {}, val), h("span", {}, name));
+  return h("div", { class: "metrics" },
+    card(fmt(m.rmse, 3), `${label}RMSE (typical error)`, "model"),
+    card(fmt(m.mae, 3), `${label}mean absolute error`),
+    card(fmt(m.bias, 3), `${label}bias (model − measured)`),
+    card(m.r2 == null ? "–" : fmt(m.r2, 3), `${label}R² (1 = perfect)`),
+    card(fmt(m.max_abs, 3), `${label}largest error`));
+}
+
+// ------------------------------------------------------------------ step 3: test
+function renderTest(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Test", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const chart = h("div", { class: "plot tall" }, h("div", { class: "loading" }, "Running the model…"));
+  const metricsBox = h("div", {}), checks = h("div", {});
+  const extraBox = h("div", { class: "plot short" });
+  const extraSel = h("select", { "aria-label": "Show an intermediate result" });
+  const splitIn = h("input", { type: "range", min: 30, max: 95, step: 1, value: Math.round((p.split || 0.7) * 100), "aria-label": "Share of data used for fitting" });
+  const splitLbl = h("b", {});
+  let last = null;
+
+  const run = debounce(async (params) => {
+    try {
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, { mode: "free", part: "all", params });
+      last = r;
+      drawSim(chart, r);
+      metricsBox.replaceChildren(metricCards(r.metrics_train, "fit period: "));
+      checks.replaceChildren(...testChecks(r));
+      if (!extraSel.options.length) {
+        r.outputs.filter((o) => o !== r.target).forEach((o) => extraSel.append(h("option", { value: o }, o)));
+        extraSel.hidden = !extraSel.options.length;
+      }
+      drawExtra();
+      if (!p.model.tested) { p.model.tested = true; api("PATCH", `/api/projects/${p.id}`, { model: { tested: true } }).then((q) => { S.project = q; updateRail(); }); }
+    } catch (e) {
+      chart.replaceChildren(h("div", { class: "note bad" }, e.message, " ", h("a", { href: `#/p/${p.id}/model` }, "Go to Model")));
+    }
+  }, 180);
+  const drawExtra = () => {
+    if (!last || !extraSel.value) { extraBox.hidden = true; return; }
+    extraBox.hidden = false;
+    draw(extraBox, [{ x: last.chart.x, y: last.chart.series[extraSel.value], type: "scattergl", mode: "lines", line: { color: css("--ink-2"), width: 1.4 }, name: extraSel.value }],
+      { height: 220, showlegend: false, yaxis: { title: { text: extraSel.value }, gridcolor: css("--rule-2") } });
+  };
+  extraSel.addEventListener("change", drawExtra);
+  const updSplit = () => { splitLbl.textContent = `${splitIn.value}% fit · ${100 - splitIn.value}% test`; };
+  splitIn.addEventListener("input", updSplit);
+  splitIn.addEventListener("change", async () => {
+    S.project = await api("PATCH", `/api/projects/${p.id}`, { split: +splitIn.value / 100 }); run();
+  });
+  updSplit();
+
+  // manual tuning sliders: the fastest way to build intuition for what each parameter does
+  const params = p.model.params || {};
+  const current = {};
+  const sliders = Object.entries(params).map(([k, v]) => {
+    current[k] = v.value;
+    const lo = v.lo ?? v.value * 0.1, hi = v.hi ?? v.value * 10;
+    const logScale = lo > 0 && hi / lo >= 50;
+    const toPos = (x) => logScale ? (Math.log(x / lo) / Math.log(hi / lo)) * 1000 : ((x - lo) / (hi - lo)) * 1000;
+    const fromPos = (t) => logScale ? lo * Math.pow(hi / lo, t / 1000) : lo + (hi - lo) * t / 1000;
+    const box = h("input", { type: "number", step: "any", value: v.value });
+    const range = h("input", { type: "range", min: 0, max: 1000, value: toPos(v.value), "aria-label": `${k} value` });
+    range.addEventListener("input", () => { const x = +fromPos(+range.value).toPrecision(4); box.value = x; current[k] = x; run({ ...current }); });
+    box.addEventListener("change", () => { current[k] = +box.value; range.value = toPos(+box.value); run({ ...current }); });
+    return h("div", { class: "slider" }, h("b", {}, "$" + k), range, box);
+  });
+  const keep = h("button", { class: "ghost", onclick: async () => {
+    for (const [k, v] of Object.entries(current)) p.model.params[k].value = v;
+    S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params: p.model.params } });
+    toast("Saved as starting guesses");
+  } }, "Use these as starting guesses");
+
+  main.append(
+    stepHead("Test", "The model runs over your data with the starting guesses. It does not need to fit yet; check that it runs, reacts sensibly and stays in a believable range."),
+    h("section", { class: "panel" },
+      h("div", { class: "split-range" }, h("label", { class: "field" }, h("span", {}, "Data used for fitting (the rest is kept aside to test the result)"), splitIn), splitLbl),
+      metricsBox, chart,
+      h("div", { class: "row center", style: { marginTop: ".5rem" } }, h("span", { class: "muted" }, "Show an intermediate result:"), extraSel), extraBox),
+    h("div", { class: "grid2" },
+      h("section", { class: "panel" }, h("h2", {}, "Checks"), checks),
+      h("section", { class: "panel" }, h("h2", {}, "Try values by hand"),
+        sliders.length ? [h("p", { class: "muted" }, "Drag to see what each parameter does. The chart updates as you go."), h("div", { class: "sliders" }, sliders),
+          h("div", { class: "row", style: { marginTop: "1rem" } }, keep)] : h("p", { class: "muted" }, "No parameters to tune."))),
+    nextBar("Close enough is fine: the fit does the rest.", "Continue to Fit", "fit"),
+  );
+  run();
+}
+
+function testChecks(r) {
+  const out = [];
+  const meas = r.chart.series.__measured.filter((v) => v != null), mod = r.chart.series[r.target].filter((v) => v != null);
+  const range = (a) => (a.length ? Math.max(...a) - Math.min(...a) : 0);
+  if (!r.ok) out.push(h("div", { class: "note bad" }, h("p", {}, "The model stopped with a numeric error (division by zero or a value that grew too large). Check for parameters that can be 0 in a division, or lower the starting guesses.")));
+  else out.push(h("div", { class: "note good" }, h("p", {}, "The model runs over the whole period without numeric errors.")));
+  if (mod.length < meas.length * 0.9) out.push(h("div", { class: "note warn" }, h("p", {}, "The model has missing values. A data input might be empty for part of the period.")));
+  if (range(mod) > 10 * Math.max(range(meas), 1e-9)) out.push(h("div", { class: "note warn" }, h("p", {}, "The model swings far more than the measurements. A heat capacity or time constant that is too small often causes this; raise its starting guess.")));
+  else if (range(mod) < 0.02 * range(meas)) out.push(h("div", { class: "note warn" }, h("p", {}, "The model barely moves. It may not be connected to the inputs that drive the measurement, or a capacity is far too large.")));
+  if (r.metrics_train && r.metrics_train.r2 != null && r.metrics_train.r2 > 0.8) out.push(h("div", { class: "note good" }, h("p", {}, "Already a close match. Fitting will fine-tune it.")));
+  else if (r.ok) out.push(h("div", { class: "note" }, h("p", {}, "Not matching yet is normal. The fit will search between the lowest and highest values you set.")));
+  return out;
+}
+
+// ------------------------------------------------------------------ step 4: fit
+const METHOD_NAMES = { differential_evolution: "Global search", least_squares: "Least squares", "Nelder-Mead": "Nelder–Mead",
+  Powell: "Powell", "L-BFGS-B": "L-BFGS-B", evolver: "mufit Evolver", grid: "Grid search" };
+
+function renderFit(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Fit", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const methods = (S.info && S.info.methods) || { differential_evolution: "" };
+  const order = ["differential_evolution", "least_squares", "Nelder-Mead", "Powell", "L-BFGS-B", "evolver", "grid"].filter((m) => methods[m]);
+  const chosen = localStorage.getItem("fimufit.method") || "differential_evolution";
+  const methodBox = h("div", { class: "methods", role: "radiogroup", "aria-label": "Fitting method" }, order.map((m) => h("label", { class: "method" },
+    h("input", { type: "radio", name: "method", value: m, checked: m === chosen }),
+    h("strong", {}, METHOD_NAMES[m] || m, m === "differential_evolution" ? h("span", { class: "tag ok", style: { marginLeft: ".4rem" } }, "start here") : null),
+    h("small", {}, methods[m]))));
+  const seg = (name, opts, val) => h("div", { class: "segmented", role: "radiogroup" }, opts.map(([v, l]) => h("label", {},
+    h("input", { type: "radio", name, value: v, checked: String(val) === String(v) }), l)));
+  const effort = seg("effort", [["30", "Quick"], ["100", "Normal"], ["300", "Thorough"]], localStorage.getItem("fimufit.effort") || "100");
+  const metric = h("select", {}, [["rmse", "RMSE: punishes big misses"], ["mae", "Mean absolute error: robust to outliers"],
+    ["sae", "Sum of absolute errors (original mufit)"], ["sse", "Sum of squared errors"]].map(([v, l]) => h("option", { value: v }, l)));
+  const mode = seg("fitmode", [["free", "Free simulation"], ["ahead", "Short-term prediction"]], "free");
+  const horizon = h("input", { type: "number", min: 1, value: 12, style: { width: "5rem" } });
+  const horizonRow = h("label", { class: "field", hidden: true }, h("span", {}, `Steps ahead (1 step = ${fmtDuration(p.merged.interval)})`), horizon);
+  mode.addEventListener("change", () => { horizonRow.hidden = $("input[name=fitmode]:checked", mode).value !== "ahead"; });
+
+  const params = p.model.params || {};
+  const boundsTable = h("table", { class: "data" },
+    h("thead", {}, h("tr", {}, ["Fit", "Parameter", "Lowest", "Starting value", "Highest"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, Object.entries(params).map(([k, v]) => h("tr", {},
+      h("td", {}, h("input", { type: "checkbox", checked: v.fit !== false, "aria-label": `Fit ${k}`, onchange: (e) => { v.fit = e.target.checked; } })),
+      h("td", {}, h("code", {}, "$" + k)),
+      h("td", {}, h("input", { type: "number", step: "any", value: v.lo ?? "", onchange: (e) => { v.lo = e.target.value === "" ? null : +e.target.value; } })),
+      h("td", {}, h("input", { type: "number", step: "any", value: v.value ?? "", onchange: (e) => { v.value = +e.target.value; } })),
+      h("td", {}, h("input", { type: "number", step: "any", value: v.hi ?? "", onchange: (e) => { v.hi = e.target.value === "" ? null : +e.target.value; } }))))));
+
+  const runBox = h("section", { class: "panel", hidden: true });
+  const resultBox = h("div", {});
+  const startBtn = h("button", { onclick: start }, "Start fitting");
+
+  main.append(
+    stepHead("Fit", "fimufit tries many parameter values and keeps the set where the model follows the measurements best. Only the fit period is used; the test period stays unseen."),
+    h("section", { class: "panel" }, h("h2", {}, "Method"), methodBox,
+      h("div", { class: "row", style: { marginTop: "1rem" } },
+        h("label", { class: "field" }, h("span", {}, "Effort"), effort),
+        h("label", { class: "field" }, h("span", {}, "What counts as a good fit"), metric),
+        h("label", { class: "field" }, h("span", {}, "Fit for"), mode), horizonRow)),
+    h("section", { class: "panel" }, h("h2", {}, "Search range"), h("div", { class: "table-scroll" }, boundsTable),
+      h("div", { class: "row", style: { marginTop: "1rem" } }, startBtn)),
+    runBox, resultBox);
+
+  if (p.fit) showResult(p.fit);
+
+  async function start() {
+    const method = $("input[name=method]:checked", methodBox).value;
+    const eff = $("input[name=effort]:checked", effort).value;
+    localStorage.setItem("fimufit.method", method); localStorage.setItem("fimufit.effort", eff);
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params } });
+      const before = await api("POST", `/api/projects/${p.id}/simulate`, { mode: "free", part: "all" });
+      const job = await api("POST", `/api/projects/${p.id}/fit`, { method, metric: metric.value, maxiter: +eff,
+        mode: $("input[name=fitmode]:checked", mode).value, horizon: +horizon.value });
+      S.before = before;
+      watch(job.id);
+    } catch (e) { toast(e.message, true); }
+  }
+
+  function watch(jid) {
+    startBtn.disabled = true;
+    resultBox.replaceChildren();
+    runBox.hidden = false;
+    const bar = h("div", { class: "progress indeterminate" }, h("i"));
+    const line = h("div", { class: "status-line" });
+    const conv = h("div", { class: "plot short" });
+    const ptab = h("div", { class: "table-scroll" });
+    const cancel = h("button", { class: "ghost", onclick: () => api("POST", `/api/jobs/${jid}/cancel`) }, "Stop and keep best so far");
+    runBox.replaceChildren(h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, "Fitting…"), h("span", { class: "spacer" }), cancel), bar, line, conv, ptab);
+    const tick = async () => {
+      let j;
+      try { j = await api("GET", `/api/jobs/${jid}`); } catch (e) { clearInterval(S.pollTimer); toast(e.message, true); return; }
+      line.replaceChildren(
+        h("span", {}, "Tries ", h("b", {}, j.evals.toLocaleString())),
+        h("span", {}, "Best error ", h("b", {}, fmt(j.best, 4))),
+        h("span", {}, "Time ", h("b", {}, `${j.elapsed.toFixed(0)} s`)));
+      if (j.history.length > 1) draw(conv, [{ x: j.history.map((r) => r[0]), y: j.history.map((r) => r[1]), mode: "lines", line: { color: css("--model"), width: 2, shape: "hv" } }],
+        { height: 220, showlegend: false, hovermode: "closest", xaxis: { title: { text: "tries" }, gridcolor: css("--rule-2") }, yaxis: { type: "log", title: { text: "best error" }, gridcolor: css("--rule-2") } });
+      ptab.replaceChildren(h("table", { class: "data" }, h("tbody", {}, Object.entries(j.params || {}).map(([k, v]) =>
+        h("tr", {}, h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" }, fmt(v, 5)))))));
+      if (j.status !== "running") {
+        clearInterval(S.pollTimer);
+        startBtn.disabled = false;
+        bar.classList.remove("indeterminate"); bar.firstChild.style.width = "100%";
+        runBox.querySelector("h2").textContent = j.status === "error" ? "Fit failed" : j.status === "cancelled" ? "Stopped" : "Done";
+        cancel.remove();
+        if (j.status === "error") { runBox.append(h("div", { class: "note bad" }, j.error)); return; }
+        S.project = await api("GET", `/api/projects/${p.id}`);
+        updateRail();
+        showResult(j.result, true);
+      }
+    };
+    clearInterval(S.pollTimer);
+    S.pollTimer = setInterval(tick, 700);
+    tick();
+  }
+
+  async function showResult(res, fresh) {
+    const pr = S.project.model.params;
+    const atBound = new Set(res.at_bound || []);
+    const chart = h("div", { class: "plot tall" }, h("div", { class: "loading" }, "Running the fitted model…"));
+    const metricsBox = h("div", {});
+    const sweepBox = h("div", { class: "grid2" }, h("div", { class: "loading" }, "Checking how sharply each parameter is determined…"));
+    resultBox.replaceChildren(
+      h("section", { class: "panel" },
+        h("h2", {}, fresh ? "Result" : "Last fit"),
+        h("p", { class: "muted" }, `${METHOD_NAMES[res.method] || res.method}: ${res.evals.toLocaleString()} tries in ${res.seconds.toFixed(1)} s${res.cancelled ? " (stopped early)" : ""}.`),
+        atBound.size ? h("div", { class: "note warn" }, h("p", {}, `${[...atBound].map((k) => "$" + k).join(", ")} ended at the edge of the search range. The best value may lie outside it: widen that range and fit again.`)) : null,
+        h("div", { class: "table-scroll" }, h("table", { class: "data" },
+          h("thead", {}, h("tr", {}, h("th", {}, "Parameter"), h("th", { class: "num" }, "Fitted value"), h("th", { class: "num" }, "Range"))),
+          h("tbody", {}, Object.entries(res.params).map(([k, v]) => h("tr", {},
+            h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" + (atBound.has(k) ? " at-bound" : "") }, fmt(v, 5)),
+            h("td", { class: "num muted" }, pr[k] ? `${fmt(pr[k].lo)} … ${fmt(pr[k].hi)}` : "")))))),
+        h("div", { style: { height: "1rem" } }), metricsBox, chart),
+      h("section", { class: "panel" }, h("h2", {}, "How well is each parameter pinned down?"),
+        h("p", { class: "muted" }, "Error when one parameter is changed and the others are kept at their fitted value. A sharp valley means the data clearly determines it; a flat line means it barely matters, or another parameter can make up for it."),
+        sweepBox),
+      nextBar("", "Continue to Predict", "predict"));
+    try {
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, { mode: "free", part: "all" });
+      drawSim(chart, r, { compare: fresh ? S.before : null });
+      metricsBox.replaceChildren(
+        h("h3", {}, "Fit period"), metricCards(r.metrics_train),
+        h("h3", {}, "Test period (not used for fitting)"), metricCards(r.metrics_test),
+        r.metrics_test.rmse > 2 * r.metrics_train.rmse ? h("div", { class: "note warn" }, h("p", {}, "The model does much worse on the test period. It may be fitting noise (too many parameters) or the test period behaves differently.")) : null);
+    } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+    try {
+      const sw = await api("POST", `/api/projects/${p.id}/sweep`, {});
+      sweepBox.replaceChildren(...Object.entries(sw).map(([k, s]) => {
+        const el = h("div", { class: "plot short" });
+        setTimeout(() => draw(el, [{ x: s.x, y: s.y, mode: "lines", line: { color: css("--model"), width: 2 } }], {
+          height: 220, showlegend: false, hovermode: "closest",
+          shapes: [{ type: "line", x0: s.value, x1: s.value, yref: "paper", y0: 0, y1: 1, line: { color: css("--ink-3"), dash: "dot" } }],
+          xaxis: { title: { text: "$" + k }, gridcolor: css("--rule-2") }, yaxis: { title: { text: "RMSE" }, gridcolor: css("--rule-2") } }));
+        return el;
+      }));
+    } catch (e) { sweepBox.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+  }
+}
+
+// ------------------------------------------------------------------ step 5: predict
+function renderPredict(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Predict", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const iv = p.merged.interval;
+  const modeSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Prediction type" },
+    [["free", "Simulation"], ["ahead", "Forecast from measurements"]].map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "pmode", value: v, checked: i === 0 }), l)));
+  const partSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Period" },
+    [["test", "Test period"], ["all", "Whole period"]].map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "ppart", value: v, checked: i === 0 }), l)));
+  const horizon = h("input", { type: "number", min: 1, value: Math.max(1, Math.round(3600 / iv)), style: { width: "6rem" } });
+  const hLabel = h("small", {});
+  const horizonField = h("label", { class: "field", hidden: true }, h("span", {}, "Look ahead (steps)"), horizon, hLabel);
+  const explain = h("p", { class: "muted" });
+  const chart = h("div", { class: "plot tall" });
+  const metricsBox = h("div", {});
+  const dl = h("a", { class: "button ghost small" }, "Download these results (CSV)");
+
+  const run = debounce(async () => {
+    const mode = $("input[name=pmode]:checked", modeSeg).value, part = $("input[name=ppart]:checked", partSeg).value;
+    horizonField.hidden = mode !== "ahead";
+    hLabel.textContent = `= ${fmtDuration(+horizon.value * iv)}`;
+    explain.textContent = mode === "free"
+      ? "Simulation: the model only gets the inputs (weather, power, …) and runs on its own from the first measured value. This shows whether it has really learned the behaviour."
+      : `Forecast: every ${fmtDuration(+horizon.value * iv)} the model is reset to the measured state and predicts the next ${fmtDuration(+horizon.value * iv)} ahead, like a forecast in a controller would.`;
+    dl.href = `/api/projects/${p.id}/simulate.csv?mode=${mode}&horizon=${horizon.value}&part=${part}`;
+    chart.replaceChildren(h("div", { class: "loading" }, "Running…"));
+    try {
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, { mode, horizon: +horizon.value, part });
+      chart.replaceChildren();
+      drawSim(chart, r, { showSplit: part === "all" });
+      metricsBox.replaceChildren(metricCards(part === "test" ? r.metrics : r.metrics_test, part === "test" ? "test: " : "test: "));
+    } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+  }, 150);
+  [modeSeg, partSeg].forEach((x) => x.addEventListener("change", run));
+  horizon.addEventListener("input", run);
+
+  const params = Object.entries(p.model.params || {});
+  main.append(
+    stepHead("Predict", p.fit ? "Use the fitted model on data it has not seen." : "These results use the starting guesses; fit first for real predictions.",
+      h("a", { class: "button ghost small", href: `/api/projects/${p.id}/export` }, "Export project (.zip)")),
+    !p.fit ? h("div", { class: "note warn" }, h("p", {}, "No fit yet. ", h("a", { href: `#/p/${p.id}/fit` }, "Go to Fit"))) : null,
+    h("section", { class: "panel" },
+      h("div", { class: "row" }, h("label", { class: "field" }, h("span", {}, "Type"), modeSeg), h("label", { class: "field" }, h("span", {}, "Period"), partSeg), horizonField,
+        h("span", { class: "spacer" }), dl),
+      explain, metricsBox, chart),
+    h("section", { class: "panel" }, h("h2", {}, "Fitted parameters"),
+      h("table", { class: "data", style: { maxWidth: "32rem" } }, h("tbody", {}, params.map(([k, v]) => h("tr", {}, h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" }, fmt(v.value, 5)))))),
+      h("p", { class: "muted", style: { marginTop: "1rem" } }, "The project export contains your files, the merged data, the model, these parameters and a small Python script that reruns everything without this interface.")));
+  run();
+}
