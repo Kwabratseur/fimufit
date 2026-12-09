@@ -113,6 +113,10 @@ def metrics(measured, predicted):
             "max_abs": float(np.max(np.abs(r)))}
 
 
+class _StopRun(Exception):
+    """Internal: the model hit a numeric error; the run is marked as failed."""
+
+
 class FitCancelled(Exception):
     """Raised inside an optimizer callback when the user cancels a fit."""
 
@@ -235,6 +239,10 @@ class MultiFitter(object):
         """! Retrieves all current variables, constants and predictors,
             fills them into lambdafunctions and puts the results into predictors
         """
+        with np.errstate(all="ignore"):
+            self._calculate()
+
+    def _calculate(self):
         env = self.parameters()
         for i in self.lambdaDict:
             args = [env[j] for j in self._argspec[i]]
@@ -408,6 +416,34 @@ class MultiFitter(object):
             out[k][0] = state.get(k, np.nan)
         ok = True
         dt = self.dt
+        # numpy warnings (e.g. division by zero) would otherwise try to import inside the sandboxed
+        # model evaluation; inf/nan results are handled below as a failed simulation
+        try:
+            with np.errstate(all="ignore"):
+                self._run_loop(rows, names, funcs, specs, outputs, data_cols, state, out, consts, start, stop,
+                               reset_every, dt)
+        except _StopRun:
+            ok = False
+        if ok:
+            for k in outputs:
+                if not np.all(np.isfinite(out[k][~np.isnan(out[k])])):
+                    ok = False
+                    break
+        result = {"index": np.arange(start, stop), "ok": ok}
+        result.update(out)
+        if err is not None:
+            meas = np.array([r.get(err, np.nan) for r in rows[start:stop]], dtype=float)
+            pred = out[err] if err in out else np.full(stop - start, np.nan)
+            res = meas - pred
+            res[0] = np.nan  # the first value is the initial condition, not a prediction
+            if not ok:
+                res[~np.isfinite(res)] = 1e9
+            result["measured"] = meas
+            result["residual"] = res
+        return result
+
+    @staticmethod
+    def _run_loop(rows, names, funcs, specs, outputs, data_cols, state, out, consts, start, stop, reset_every, dt):
         for step, i in enumerate(range(start, stop - 1)):
             row = rows[i]
             if reset_every and step % reset_every == 0 and step > 0:
@@ -426,22 +462,9 @@ class MultiFitter(object):
                     env[k] = v
                     state[k] = v
             except (OverflowError, ZeroDivisionError, ValueError, TypeError):
-                ok = False
-                break
+                raise _StopRun()
             for k in outputs:
                 out[k][step + 1] = state[k]
-        result = {"index": np.arange(start, stop), "ok": ok}
-        result.update(out)
-        if err is not None:
-            meas = np.array([r.get(err, np.nan) for r in rows[start:stop]], dtype=float)
-            pred = out[err] if err in out else np.full(stop - start, np.nan)
-            res = meas - pred
-            res[0] = np.nan  # the first value is the initial condition, not a prediction
-            if not ok:
-                res[np.isnan(res)] = 1e9
-            result["measured"] = meas
-            result["residual"] = res
-        return result
 
     def objective(self, values, err, metric="sae", start=0, stop=None, reset_every=None):
         """! Score for an array of parameter values ordered like solveList."""

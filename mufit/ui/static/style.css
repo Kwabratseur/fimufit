@@ -332,3 +332,10 @@ main, .file-card, .panel, .file-card .inner { min-width: 0; }
   .align-grid { grid-template-columns: minmax(0, 1fr); }
   .align-side { border-left: 0; padding-left: 0; border-top: 1.5px solid var(--rule-2); padding-top: 1rem; }
 }
+
+/* ---------- data generator ---------- */
+.generator { margin-top: 1.25rem; border-color: var(--ink-3); }
+.gen-cols { display: grid; gap: .6rem; margin-bottom: .6rem; }
+.gen-col { border: 1.5px solid var(--rule-2); border-radius: var(--r-md); padding: .65rem .8rem; background: var(--paper); }
+.gen-steps { margin-top: .6rem; max-width: 34rem; }
+.gen-steps input { width: 7rem; }
