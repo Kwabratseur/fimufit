@@ -296,11 +296,15 @@ function renderData(main) {
     } catch (e) { toast(e.message, true); route(); }
   }
 
+  const genBox = h("div", {});
+  S.genBox = genBox;
   main.append(
-    stepHead("Data", "Add your CSV files, give each measured column the name your model will use, and merge everything onto one time grid."),
-    drop,
+    stepHead("Data", "Add your CSV files, give each measured column the name your model will use, and merge everything onto one time grid.",
+      h("button", { class: "ghost", onclick: () => openGenerator() }, "Generate data")),
+    drop, genBox,
     h("div", { style: { height: "1.25rem" } }),
   );
+  if (S.gen && S.gen.pid === p.id) renderGenerator();
   if (!p.files.length) {
     main.append(h("p", { class: "muted" }, "Tip: files can come from different sources and have different time steps; fimufit lines them up for you."));
     return;
@@ -323,6 +327,7 @@ function fileCard(f) {
     unix_s: `Unix seconds in "${t.column}"`, unix_ms: `Unix milliseconds in "${t.column}"`, format: `time "${t.column}" as ${t.format}`,
     row: "no time column: one row per interval" }[t.mode] || t.mode);
   facts.push(`${f.rows.toLocaleString()} rows`);
+  if (f.generator) facts.unshift("generated");
 
   const chartBox = h("div", { class: "plot short", hidden: true });
   const chartBtn = h("button", { class: "ghost small", onclick: async () => {
@@ -377,7 +382,7 @@ function fileCard(f) {
   return h("article", { class: "file-card" },
     h("header", {}, h("span", { class: "file-dot", style: { background: fileColor(p, f.id) } }), h("h3", {}, f.name),
       h("div", { class: "facts" }, facts.map((x) => h("span", { class: "tag" }, x))),
-      h("div", { class: "actions" }, chartBtn,
+      h("div", { class: "actions" }, f.generator ? h("button", { class: "ghost small", onclick: () => openGenerator(f) }, "Edit profile") : null, chartBtn,
         h("button", { class: "danger small", onclick: async () => {
           if (!confirm(`Remove ${f.name} from this project?`)) return;
           S.project = await api("DELETE", `/api/projects/${p.id}/files/${f.id}`); await autoMerge(); route();
@@ -641,6 +646,181 @@ function mergePanel() {
       h("label", { class: "field" }, h("span", {}, "From (UTC)"), fStart),
       h("label", { class: "field" }, h("span", {}, "Until (UTC)"), fEnd)),
     chartBox, statsBox);
+}
+
+// ---- data generator: build profiles (ProfileGenerator steps and more), optionally run the model on them
+const GEN_KINDS = {
+  steps: ["Steps (value until row)", []],
+  constant: ["Constant", [["value", "Value", 0]]],
+  ramp: ["Straight line", [["start_value", "From", 0], ["end_value", "To", 1]]],
+  daily: ["Day and night cycle", [["mean", "Average", 10], ["amplitude", "Up and down by", 5], ["peak_hour", "Highest at hour", 15]]],
+  sun: ["Sun", [["peak", "Peak", 500], ["sunrise", "Sunrise (hour)", 8], ["sunset", "Sunset (hour)", 17]]],
+  schedule: ["Daily on/off schedule", [["on", "On value", 1], ["off", "Off value", 0], ["from_hour", "On from hour", 7], ["to_hour", "Off at hour", 22]]],
+  random: ["Random walk", [["mean", "Start at", 0], ["step", "Step size", 0.1], ["min", "Lowest", ""], ["max", "Highest", ""]]],
+};
+
+async function openGenerator(file) {
+  const p = S.project;
+  if (!S.genTemplates) {
+    try { S.genTemplates = await api("GET", "/api/profiles/templates"); } catch (e) { return toast(e.message, true); }
+  }
+  const base = file && file.generator ? file.generator : S.genTemplates.templates.room.spec;
+  S.gen = { pid: p.id, fid: file ? file.id : null, name: file ? file.name.replace(/\.csv$/i, "") : "generated",
+    spec: JSON.parse(JSON.stringify(base)) };
+  S.gen.spec.simulate = S.gen.spec.simulate || { enabled: false };
+  renderGenerator();
+  S.genBox.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderGenerator() {
+  const G = S.gen, p = S.project, spec = G.spec;
+  const box = S.genBox;
+  if (!box) return;
+  const preview = h("div", { class: "plot" });
+  const msg = h("div", {});
+  const modelBox = h("div", {});
+  const refresh = debounce(async () => {
+    try {
+      const r = await api("POST", `/api/projects/${p.id}/generate/preview`, { spec });
+      msg.replaceChildren(h("p", { class: "muted" }, `${r.rows.toLocaleString()} rows from ${r.start} to ${r.end} UTC`));
+      drawStack(preview, r.chart, Object.keys(r.chart.series));
+    } catch (e) { msg.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+  }, 350);
+
+  const num = (obj, key, label, opts = {}) => h("label", { class: "field" }, h("span", {}, label),
+    h("input", { type: "number", step: "any", value: obj[key] ?? "", style: { width: opts.width || "7rem" }, oninput: (e) => {
+      obj[key] = e.target.value === "" ? "" : +e.target.value; refresh(); if (opts.after) opts.after();
+    } }));
+
+  // time axis
+  const unitSel = h("select", { "aria-label": "Step unit" }, [["1", "seconds"], ["60", "minutes"], ["3600", "hours"], ["86400", "days"]].map(([v, l]) => h("option", { value: v }, l)));
+  const unit = [86400, 3600, 60, 1].find((u) => spec.interval % u === 0) || 1;
+  unitSel.value = String(unit);
+  const stepIn = h("input", { type: "number", min: 1, step: "any", value: spec.interval / unit, style: { width: "5rem" }, "aria-label": "Step" });
+  const span = h("small", { class: "muted" });
+  const showSpan = () => { span.textContent = `= ${fmtDuration(Math.round(spec.interval * (spec.length - 1)))}`; };
+  const setStep = () => { spec.interval = Math.max(1, +stepIn.value * +unitSel.value); showSpan(); refresh(); };
+  stepIn.addEventListener("input", setStep); unitSel.addEventListener("change", setStep);
+  const startIn = h("input", { type: "datetime-local", value: String(spec.start || "2025-01-01 00:00").replace(" ", "T").slice(0, 16),
+    oninput: (e) => { spec.start = e.target.value.replace("T", " "); refresh(); } });
+  showSpan();
+
+  const tmpl = h("select", { "aria-label": "Start from", onchange: (e) => {
+    const t = S.genTemplates.templates[e.target.value];
+    if (!t) return;
+    G.spec = JSON.parse(JSON.stringify(t.spec)); G.spec.simulate = G.spec.simulate || { enabled: false };
+    renderGenerator();
+  } }, h("option", { value: "" }, "Start from…"), Object.entries(S.genTemplates.templates).map(([k, t]) => h("option", { value: k }, t.label)));
+  const nameIn = h("input", { value: G.name, "aria-label": "File name", oninput: (e) => { G.name = e.target.value; } });
+
+  const colsBox = h("div", { class: "gen-cols" }, spec.columns.map((c, i) => columnEditor(c, i)));
+
+  function columnEditor(c, i) {
+    const kindSel = h("select", { "aria-label": "Shape", onchange: (e) => {
+      c.kind = e.target.value;
+      for (const [k, , d] of GEN_KINDS[c.kind][1]) if (c[k] === undefined) c[k] = d;
+      if (c.kind === "steps" && !c.steps) c.steps = [[0, Math.round(spec.length / 2)], [1, spec.length]];
+      renderGenerator();
+    } }, Object.entries(GEN_KINDS).map(([k, [l]]) => h("option", { value: k, selected: c.kind === k }, l)));
+    const fields = (GEN_KINDS[c.kind] || [null, []])[1].map(([k, l]) => num(c, k, l));
+    let steps = null;
+    if (c.kind === "steps") {
+      c.steps = c.steps || [];
+      const stepTime = (row) => {
+        const t = Date.parse(String(spec.start).replace(" ", "T") + "Z") + row * spec.interval * 1000;
+        return Number.isNaN(t) ? "" : new Date(t).toISOString().slice(0, 16).replace("T", " ");
+      };
+      steps = h("table", { class: "data gen-steps" },
+        h("thead", {}, h("tr", {}, h("th", {}, "Value"), h("th", {}, "Until row"), h("th", {}, "Until (UTC)"), h("th", {}))),
+        h("tbody", {}, c.steps.map((st, j) => {
+          const when = h("td", { class: "muted" }, stepTime(st[1]));
+          return h("tr", {},
+            h("td", {}, h("input", { type: "number", step: "any", value: st[0], "aria-label": "Value", oninput: (e) => { st[0] = +e.target.value; refresh(); } })),
+            h("td", {}, h("input", { type: "number", min: 0, step: 1, value: st[1], "aria-label": "Until row", oninput: (e) => { st[1] = Math.round(+e.target.value); when.textContent = stepTime(st[1]); refresh(); } })),
+            when,
+            h("td", {}, h("button", { class: "danger small", "aria-label": "Remove step", onclick: () => { c.steps.splice(j, 1); renderGenerator(); } }, "Remove")));
+        })),
+        h("tfoot", {}, h("tr", {}, h("td", { colspan: 4 }, h("button", { class: "ghost small", onclick: () => {
+          const last = c.steps.length ? c.steps[c.steps.length - 1] : null;
+          if (!last) c.steps.push([0, spec.length]);
+          else if (last[1] >= spec.length) {
+            // the last step already reaches the end: split it in two
+            const from = c.steps.length > 1 ? c.steps[c.steps.length - 2][1] : 0;
+            last[1] = Math.round((from + spec.length) / 2);
+            c.steps.push([last[0], spec.length]);
+          } else c.steps.push([last[0], spec.length]);
+          renderGenerator();
+        } }, "Add step")))));
+    }
+    return h("div", { class: "gen-col" },
+      h("div", { class: "row" },
+        h("label", { class: "field" }, h("span", {}, "Column name"), h("input", { value: c.name || "", class: "mono", style: { width: "9rem" }, spellcheck: "false",
+          oninput: (e) => { c.name = e.target.value.trim(); refresh(); } })),
+        h("label", { class: "field" }, h("span", {}, "Shape"), kindSel),
+        fields,
+        num(c, "noise", "Noise (±)", { width: "5.5rem" }),
+        h("span", { class: "spacer" }),
+        h("button", { class: "danger small", onclick: () => { spec.columns.splice(i, 1); renderGenerator(); } }, "Remove column")),
+      steps);
+  }
+
+  // model column
+  const sim = spec.simulate;
+  const simToggle = h("input", { type: "checkbox", checked: !!sim.enabled, onchange: (e) => { sim.enabled = e.target.checked; drawModel(); refresh(); } });
+  async function drawModel() {
+    if (!sim.enabled) { modelBox.replaceChildren(); return; }
+    modelBox.replaceChildren(h("p", { class: "muted" }, "Reading the model…"));
+    let s;
+    try { s = await api("POST", `/api/projects/${p.id}/model/check`, { text: p.model.text, save: false }); }
+    catch (e) { modelBox.replaceChildren(h("div", { class: "note bad" }, `The model in step 2 has an error: ${e.message}`)); return; }
+    sim.params = sim.params || {};
+    const names = [...s.info.fit, ...s.info.fixed];
+    names.forEach((k) => { if (sim.params[k] === undefined) sim.params[k] = (p.model.params[k] || {}).value ?? (p.model.fixed || {})[k] ?? 1; });
+    const outs = s.info.outputs;
+    if (!outs.includes(sim.target)) sim.target = s.info.states[0] || outs[outs.length - 1];
+    const missing = s.info.inputs.filter((x) => x !== "dt" && !spec.columns.some((c) => c.name === x));
+    modelBox.replaceChildren(
+      h("p", { class: "muted" }, "Uses the model from step 2 with the values below. Fitting this data should give these values back."),
+      missing.length ? h("div", { class: "note warn" }, `The model also reads ${missing.join(", ")}. Add ${missing.length > 1 ? "these columns" : "this column"} above.`) : null,
+      h("div", { class: "row" },
+        h("label", { class: "field" }, h("span", {}, "Calculate"), h("select", { onchange: (e) => { sim.target = e.target.value; refresh(); } },
+          outs.map((o) => h("option", { value: o, selected: o === sim.target }, o)))),
+        names.map((k) => num(sim.params, k, (s.info.fit.includes(k) ? "$" : "*") + k)),
+        h("label", { class: "field" }, h("span", {}, "Start value"), h("input", { type: "number", step: "any", value: sim.initial ?? "", style: { width: "6rem" },
+          oninput: (e) => { sim.initial = e.target.value === "" ? null : +e.target.value; refresh(); } })),
+        num(sim, "noise", "Noise (±)", { width: "5.5rem" })));
+  }
+
+  box.replaceChildren(h("section", { class: "panel generator" },
+    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, G.fid ? "Edit generated data" : "Generate data"), h("span", { class: "spacer" }), tmpl),
+    h("p", { class: "muted" }, "Build input profiles yourself, for example to try a model before you have measurements, or to create test data where the right answer is known."),
+    h("div", { class: "row" },
+      h("label", { class: "field" }, h("span", {}, "File name"), nameIn),
+      h("label", { class: "field" }, h("span", {}, "Start (UTC)"), startIn),
+      h("label", { class: "field" }, h("span", {}, "Time step"), h("span", { class: "row center", style: { gap: ".4rem" } }, stepIn, unitSel)),
+      h("label", { class: "field" }, h("span", {}, "Rows"), h("input", { type: "number", min: 2, step: 1, value: spec.length, style: { width: "7rem" },
+        oninput: (e) => { spec.length = Math.max(2, Math.round(+e.target.value)); showSpan(); refresh(); } }), span)),
+    h("h3", { style: { marginTop: "1.1rem" } }, "Columns"),
+    colsBox,
+    h("button", { class: "ghost small", onclick: () => {
+      let n = 1; while (spec.columns.some((c) => c.name === `x${n}`)) n++;
+      spec.columns.push({ name: `x${n}`, kind: "constant", value: 0, noise: 0 }); renderGenerator();
+    } }, "Add column"),
+    h("h3", { style: { marginTop: "1.1rem" } }, h("label", { class: "row center", style: { gap: ".5rem" } }, simToggle, "Also calculate a column with the model")),
+    modelBox,
+    h("h3", { style: { marginTop: "1.1rem" } }, "Preview"), msg, preview,
+    h("div", { class: "row", style: { marginTop: "1rem" } },
+      h("button", { onclick: async () => {
+        try {
+          const r = await api("POST", `/api/projects/${p.id}/generate`, { spec, name: G.name, fid: G.fid });
+          S.project = r.project; S.gen = null; S.merged = null;
+          toast(G.fid ? "Generated file updated" : "Generated file added");
+          route();
+        } catch (e) { toast(e.message, true); }
+      } }, G.fid ? "Update file" : "Add to project"),
+      h("button", { class: "ghost", onclick: () => { S.gen = null; box.replaceChildren(); } }, "Cancel"))));
+  drawModel();
+  refresh();
 }
 
 // ---- alignment editor: drag columns in time (left/right) and value (up/down)

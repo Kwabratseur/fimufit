@@ -30,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .. import dataprep as dp
+from .. import profiles as pg
 from ..main import METHODS, MultiFitter, metrics
 from ..model import EXAMPLE_MODEL, ModelError, compile_model
 
@@ -536,6 +537,69 @@ def create_app():
         ov = dp.overlap(combined) if combined else None
         return clean({"lanes": lanes, "overlap": [str(ov[0]), str(ov[1])] if ov else None,
                       "interval": (p.get("merged") or {}).get("interval")})
+
+    # ---- generated data
+    def _spec_with_model(p, spec):
+        spec = json.loads(json.dumps(spec))
+        sim = spec.get("simulate") or {}
+        if sim.get("enabled") and not sim.get("model"):
+            sim["model"] = p["model"]["text"]
+        spec["simulate"] = sim if sim.get("enabled") else None
+        return spec
+
+    @app.get("/api/profiles/templates")
+    def profile_templates():
+        from ..main import Profile
+        return {"kinds": pg.KINDS,
+                "templates": {"room": {"label": "Heated room: outdoor temperature, sun, heater", "spec": pg.ROOM_EXAMPLE},
+                              "mufit": {"label": "Original mufit test profile (ProfileGenerator)",
+                                        "spec": {**pg.from_profile(Profile), "interval": 60,
+                                                 "simulate": {"enabled": False}}},
+                              "empty": {"label": "Empty", "spec": {"start": "2025-01-01 00:00", "interval": 300,
+                                                                   "length": 288, "columns": [],
+                                                                   "simulate": {"enabled": False}}}}}
+
+    @app.post("/api/projects/{pid}/generate/preview")
+    async def generate_preview(pid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        try:
+            df = pg.generate(_spec_with_model(p, body.get("spec") or {}))
+        except Exception as exc:  # shown next to the form
+            raise HTTPException(400, str(exc))
+        return clean({"chart": series_payload(df, max_points=2000), "rows": len(df),
+                      "start": str(df.index[0]), "end": str(df.index[-1])})
+
+    @app.post("/api/projects/{pid}/generate")
+    async def generate_file(pid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        spec = body.get("spec") or {}
+        try:
+            raw = pg.to_csv_bytes(pg.generate(_spec_with_model(p, spec)))
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
+        name = (body.get("name") or "generated").strip()
+        name = re.sub(r"[^\w .-]+", "_", name) + ("" if name.lower().endswith(".csv") else ".csv")
+        fid = body.get("fid")
+        if fid:
+            f = file_entry(p, fid)
+            (pdir(pid) / "files" / f["id"]).write_bytes(raw)
+            info = dp.inspect(raw, name)
+            fresh = dp.default_mapping(info["columns"])
+            f.update({"name": name, "settings": info["settings"], "time": {**info["time"], "shift_hours": f["time"].get("shift_hours", 0)},
+                      "columns": info["columns"], "headers": info["headers"], "rows": info["rows"], "preview": info["preview"],
+                      "mapping": {c: f["mapping"].get(c, fresh[c]) for c in fresh}})
+        else:
+            f = add_file(p, name, raw)
+        f["generator"] = spec
+        sync_targets(p)
+        save(p)
+        try:
+            do_merge(p)
+        except HTTPException:
+            pass
+        return {"project": load(pid), "fid": f["id"]}
 
     # ---- merge
     def do_merge(p):

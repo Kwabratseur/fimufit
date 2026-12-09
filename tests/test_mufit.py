@@ -177,3 +177,16 @@ def test_fit_can_be_cancelled():
     mf.loadData(_synthetic(n=100))
     res = mf.fit("Tobj", bounds={"U": [0.5, 20], "C": [50, 2000]}, progress=lambda n, s, p: n >= 5)
     assert res["cancelled"] and res["evals"] == 5
+
+
+def test_numpy_division_by_zero_in_model_does_not_crash():
+    mf = MultiFitter(model="y = x / $a")
+    x = np.arange(10, dtype=float)
+    # row i+1 is predicted from the inputs of row i, so y lags x by one row
+    mf.loadData(pd.DataFrame({"x": x, "y": np.r_[0.0, x[:-1] / 2]}))
+    r = mf.run({"a": 0.0}, err="y")
+    assert r["ok"] is False
+    assert np.all(np.isfinite(r["residual"][1:]))
+    mf.loadConstants({"a": 0.5})
+    res = mf.fit("y", method="Nelder-Mead")  # unbounded: steps through a = 0
+    assert res["params"]["a"] == pytest.approx(2.0, rel=1e-3)

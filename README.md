@@ -37,6 +37,10 @@ for a password; any user name works). The Docker setup does this already.
    overlap, and in the line-up chart you drag a column sideways to move it in time or up and down to shift
    its values. Exact values, "start together with" another column or a date, and arrow-key nudging are there
    too. The merge time step can be any value.
+   No measurements yet? **Generate data** builds input profiles column by column (steps as in
+   `ProfileGenerator`, day/night cycles, sun, on/off schedules, ramps, random walks, noise) and can let the
+   model calculate a "measured" column from parameters you choose, which gives test data with known answers.
+   Generated files can be reopened and edited.
 2. **Model** — one equation per line, with a live dependency diagram and checks against your data.
 3. **Test** — run with starting guesses, drag sliders to see what each parameter does, choose how much
    data is kept aside for testing.
@@ -83,6 +87,16 @@ The original API (`Simulate`, `Evolver`, `BulkEvolver`, `BulkError`, `scipyOptim
 `name.json`; without a name nothing is written to disk.
 
 CSV cleaning is available on its own too: `mufit.dataprep.inspect`, `to_series` and `merge`.
+Data generation: `mufit.profiles.generate(spec)`; `profiles.from_profile(Profile)` turns an old
+`ProfileGenerator` dict into a spec with timestamps.
+
+## Changes in 0.3.0
+
+* Data generator (`mufit.profiles`, **Generate data** in the Data step): step profiles via `ProfileGenerator`,
+  day/night cycles, sun, schedules, ramps, random walks and noise on a timestamped axis; optionally the model
+  calculates a column from chosen parameters. Generated files keep their profile and can be edited.
+* Fix: a model that divides by a parameter crashed the fit when a solver tried 0 (numpy warning inside the
+  model sandbox). Such steps now count as a failed simulation.
 
 ## Changes in 0.2.0
 
