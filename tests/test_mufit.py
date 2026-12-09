@@ -190,3 +190,17 @@ def test_numpy_division_by_zero_in_model_does_not_crash():
     mf.loadConstants({"a": 0.5})
     res = mf.fit("y", method="Nelder-Mead")  # unbounded: steps through a = 0
     assert res["params"]["a"] == pytest.approx(2.0, rel=1e-3)
+
+
+def test_fit_reports_uncertainty():
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(_synthetic())
+    res = mf.fit("Tobj", method="least_squares", bounds={"U": [0.5, 20], "C": [50, 2000]})
+    u = res["uncertainty"]
+    assert u["names"] == ["U", "C"]
+    for name, true in (("U", 4.0), ("C", 300.0)):
+        lo, hi = u["ci95"][name]
+        assert lo < res["params"][name] < hi and 0 < u["se"][name] < 0.2 * true
+    assert u["corr"][0][0] == pytest.approx(1.0) and abs(u["corr"][0][1]) <= 1.0
+    assert np.isfinite(u["aic"]) and u["bic"] > u["aic"]

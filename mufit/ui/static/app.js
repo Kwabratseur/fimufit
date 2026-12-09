@@ -1553,10 +1553,17 @@ function renderFit(main) {
         h("p", { class: "muted" }, `${METHOD_NAMES[res.method] || res.method}: ${res.evals.toLocaleString()} tries in ${res.seconds.toFixed(1)} s${res.cancelled ? " (stopped early)" : ""}.`),
         atBound.size ? h("div", { class: "note warn" }, h("p", {}, `${[...atBound].map((k) => "$" + k).join(", ")} ended at the edge of the search range. The best value may lie outside it: widen that range and fit again.`)) : null,
         h("div", { class: "table-scroll" }, h("table", { class: "data" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Parameter"), h("th", { class: "num" }, "Fitted value"), h("th", { class: "num" }, "Range"))),
-          h("tbody", {}, Object.entries(res.params).map(([k, v]) => h("tr", {},
-            h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" + (atBound.has(k) ? " at-bound" : "") }, fmt(v, 5)),
-            h("td", { class: "num muted" }, pr[k] ? `${fmt(pr[k].lo)} … ${fmt(pr[k].hi)}` : "")))))),
+          h("thead", {}, h("tr", {}, h("th", {}, "Parameter"), h("th", { class: "num" }, "Fitted value"),
+            h("th", { class: "num" }, "Standard error"), h("th", { class: "num" }, "95% interval"), h("th", { class: "num" }, "Search range"))),
+          h("tbody", {}, Object.entries(res.params).map(([k, v]) => {
+            const u = res.uncertainty, se = u && u.se[k], ci = u && u.ci95[k];
+            return h("tr", {},
+              h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" + (atBound.has(k) ? " at-bound" : "") }, fmt(v, 5)),
+              h("td", { class: "num" }, se == null ? "–" : `${fmt(se, 3)} (${fmt(Math.abs(100 * se / v), 2)}%)`),
+              h("td", { class: "num" }, ci ? `${fmt(ci[0], 4)} … ${fmt(ci[1], 4)}` : "–"),
+              h("td", { class: "num muted" }, pr[k] ? `${fmt(pr[k].lo)} … ${fmt(pr[k].hi)}` : ""));
+          })))),
+        res.uncertainty ? uncertaintyBlock(res.uncertainty) : null,
         h("div", { style: { height: "1rem" } }), metricsBox, chart),
       h("section", { class: "panel" }, h("h2", {}, "How well is each parameter pinned down?"),
         h("p", { class: "muted" }, "Error when one parameter is changed and the others are kept at their fitted value. A sharp valley means the data clearly determines it; a flat line means it barely matters, or another parameter can make up for it."),
@@ -1582,6 +1589,19 @@ function renderFit(main) {
       }));
     } catch (e) { sweepBox.replaceChildren(h("div", { class: "note bad" }, e.message)); }
   }
+}
+
+function uncertaintyBlock(u) {
+  const strong = [];
+  u.names.forEach((a, i) => u.names.forEach((b, j) => { if (j > i && Math.abs(u.corr[i][j]) > 0.9) strong.push(`$${a} and $${b}`); }));
+  const cell = (v) => h("td", { class: "num", style: { background: `color-mix(in srgb, var(--model) ${Math.round(Math.abs(v) * 45)}%, transparent)` } }, v.toFixed(2));
+  return h("div", { style: { marginTop: "1rem" } },
+    h("p", { class: "muted", style: { fontSize: ".85rem" } }, `AIC ${fmt(u.aic, 6)} · BIC ${fmt(u.bic, 6)} (n = ${u.n.toLocaleString()}). Lower is better when comparing models fitted to the same data. The intervals assume independent errors; when the error curve below shows slow waves, the real uncertainty is larger.`),
+    u.names.length > 1 ? [h("h3", {}, "Correlation between parameters"),
+      h("div", { class: "table-scroll" }, h("table", { class: "data", style: { width: "auto" } },
+        h("thead", {}, h("tr", {}, h("th", {}), u.names.map((n) => h("th", { class: "num" }, "$" + n)))),
+        h("tbody", {}, u.names.map((n, i) => h("tr", {}, h("th", {}, "$" + n), u.corr[i].map(cell)))))),
+      strong.length ? h("div", { class: "note warn" }, h("p", {}, `${strong.join(", ")} are strongly correlated (above 0.9): the data cannot tell them apart well. Fix one of them, or use data where they act differently.`)) : null] : null);
 }
 
 // ------------------------------------------------------------------ step 5: predict
