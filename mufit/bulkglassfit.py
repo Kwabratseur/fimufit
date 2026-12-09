@@ -1,4 +1,11 @@
-from mufit import *
+"""Example script: glass temperature model fitted to a measurement CSV (needs matplotlib)."""
+from datetime import datetime
+
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from mufit import MultiFitter
+
 
 def main():
     ## Lambdamap, C = constant, other constants are added to solvelist

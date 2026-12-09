@@ -1,0 +1,14 @@
+# docker compose up -d   then open http://<server>:8765 (user name: anything, password below)
+services:
+  fimufit:
+    build: .
+    # or, once the release workflow has run: image: ghcr.io/kwabratseur/fimufit:latest
+    ports:
+      - "8765:8765"
+    environment:
+      FIMUFIT_PASSWORD: change-me
+    volumes:
+      - fimufit-data:/data
+    restart: unless-stopped
+volumes:
+  fimufit-data:
