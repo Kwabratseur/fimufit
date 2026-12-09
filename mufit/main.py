@@ -564,9 +564,55 @@ class MultiFitter(object):
                 span = hi - lo
                 if abs(best_params[n] - lo) < 1e-3 * span or abs(best_params[n] - hi) < 1e-3 * span:
                     at_bound.append(n)
+        try:
+            unc = self.uncertainty(err, best_params, start=start, stop=stop, reset_every=reset_every)
+        except (np.linalg.LinAlgError, ValueError, ZeroDivisionError):
+            unc = None
         return {"params": best_params, "score": best["score"], "metric": metric, "evals": len(history),
+                "uncertainty": unc,
                 "history": history, "seconds": time.time() - t0, "cancelled": cancelled,
                 "at_bound": at_bound, "method": method}
+
+    def uncertainty(self, err, params, start=0, stop=None, reset_every=None):
+        """! Standard errors, 95% intervals, correlations and AIC/BIC at the given parameters.
+
+        Uses the finite-difference Jacobian of the residuals (Gauss-Newton approximation of the
+        covariance, sigma^2 (J^T J)^-1). Assumes independent residuals; with autocorrelated residuals
+        the intervals are too narrow.
+        """
+        names = list(params)
+        x = np.array([float(params[n]) for n in names])
+
+        def resid(v):
+            r = self.run(dict(zip(names, v)), start=start, stop=stop, err=err, reset_every=reset_every,
+                         outputs=[err])["residual"]
+            return r
+
+        r0 = resid(x)
+        ok = np.isfinite(r0)
+        r = r0[ok]
+        n, k = r.size, len(names)
+        if n <= k:
+            raise ValueError("not enough data points")
+        J = np.empty((n, k))
+        for j in range(k):
+            h = 1e-6 * max(abs(x[j]), 1e-6)
+            xp, xm = x.copy(), x.copy()
+            xp[j] += h
+            xm[j] -= h
+            J[:, j] = (resid(xp)[ok] - resid(xm)[ok]) / (2 * h)
+        sse = float(np.sum(r ** 2))
+        sigma2 = sse / (n - k)
+        cov = sigma2 * np.linalg.pinv(J.T @ J)
+        se = np.sqrt(np.clip(np.diag(cov), 0, None))
+        with np.errstate(all="ignore"):
+            corr = cov / np.outer(se, se)
+        ll = n * math.log(sse / n) if sse > 0 else -1e300
+        return {"names": names, "n": n, "sse": sse,
+                "se": dict(zip(names, se.tolist())),
+                "ci95": {nm: [float(x[i] - 1.96 * se[i]), float(x[i] + 1.96 * se[i])] for i, nm in enumerate(names)},
+                "corr": np.nan_to_num(corr).tolist(),
+                "aic": ll + 2 * k, "bic": ll + k * math.log(n)}
 
     def sweep(self, name, lo, hi, err, n=41, metric="rmse", start=0, stop=None, reset_every=None):
         """! Score as a function of one parameter, others fixed at their current value.

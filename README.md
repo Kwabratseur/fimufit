@@ -90,6 +90,13 @@ CSV cleaning is available on its own too: `mufit.dataprep.inspect`, `to_series` 
 Data generation: `mufit.profiles.generate(spec)`; `profiles.from_profile(Profile)` turns an old
 `ProfileGenerator` dict into a spec with timestamps.
 
+## Changes in 0.4.0
+
+* Every fit reports standard errors, 95% intervals, the parameter correlation matrix (with a warning above
+  0.9) and AIC/BIC (`MultiFitter.uncertainty`, also in `fit()["uncertainty"]`). Gauss-Newton approximation
+  from the residual Jacobian; it assumes independent residuals, so intervals are optimistic when residuals
+  are autocorrelated.
+
 ## Changes in 0.3.0
 
 * Data generator (`mufit.profiles`, **Generate data** in the Data step): step profiles via `ProfileGenerator`,
