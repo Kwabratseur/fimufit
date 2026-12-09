@@ -466,6 +466,14 @@ def create_app():
         if "mapping" in body:
             for col, m in body["mapping"].items():
                 if col in f["mapping"]:
+                    for key in ("scale", "offset", "shift"):
+                        if key in m:
+                            try:
+                                m[key] = float(m[key])
+                            except (TypeError, ValueError):
+                                raise HTTPException(400, f"{key} must be a number")
+                            if not np.isfinite(m[key]):
+                                raise HTTPException(400, f"{key} must be a finite number")
                     if m.get("target"):
                         m["target"] = re.sub(r"\W+", "_", m["target"]).strip("_") or None
                     f["mapping"][col].update(m)
@@ -496,6 +504,38 @@ def create_app():
         return clean({"chart": series_payload(df), "rows": len(df), "parsed_times": ok_time,
                       "first": str(df.index.min()) if len(df) else None,
                       "last": str(df.index.max()) if len(df) else None})
+
+    @app.get("/api/projects/{pid}/sources")
+    def sources(pid: str, points: int = 1500):
+        """Every mapped column on its own (after units and time shift), for the alignment editor."""
+        p = load(pid)
+        lanes, per_target = [], {}
+        for f in p["files"]:
+            try:
+                series = dp.source_series(file_bytes(pid, f["id"]), f)
+            except Exception as exc:
+                raise HTTPException(400, f"{f['name']}: {exc}")
+            for orig, ser in series.items():
+                m = f["mapping"][orig]
+                valid = ser.dropna()
+                if valid.empty:
+                    continue
+                x, ys = dp.decimate(valid.index.strftime("%Y-%m-%d %H:%M:%S").tolist(), [valid.to_numpy()],
+                                    max(200, min(points, 6000)))
+                step = valid.index.to_series().diff().dt.total_seconds().median() if len(valid) > 2 else None
+                lanes.append({"fid": f["id"], "file": f["name"], "col": orig, "target": m["target"],
+                              "scale": m.get("scale", 1.0), "offset": m.get("offset", 0.0),
+                              "shift": m.get("shift", 0.0), "file_shift_hours": f["time"].get("shift_hours", 0),
+                              "x": x, "y": ys[0], "n": int(len(valid)), "step": step,
+                              "start": str(valid.index.min()) if len(valid) else None,
+                              "end": str(valid.index.max()) if len(valid) else None})
+                per_target.setdefault(m["target"], []).append(ser)
+        order = {t: i for i, t in enumerate(p.get("order", []))}
+        lanes.sort(key=lambda l: (order.get(l["target"], 999), l["file"], l["col"]))
+        combined = [pd.concat(v).sort_index() for v in per_target.values()]
+        ov = dp.overlap(combined) if combined else None
+        return clean({"lanes": lanes, "overlap": [str(ov[0]), str(ov[1])] if ov else None,
+                      "interval": (p.get("merged") or {}).get("interval")})
 
     # ---- merge
     def do_merge(p):
