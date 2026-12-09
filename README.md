@@ -14,8 +14,8 @@ Pick whichever suits you:
 | | How | Needs |
 |---|---|---|
 | **Ready-made app** | Download `fimufit-windows.zip` / `-macos` / `-linux` from [Releases](https://github.com/Kwabratseur/fimufit/releases), unzip, double-click `fimufit` | nothing |
-| **One-click from source** | Download this repository, double-click `start_fimufit_windows.bat` (Windows) or `start_fimufit.command` (macOS), or run `./start_fimufit.sh` (Linux). The first start installs everything. | Python 3.9+ |
-| **pip** | `pip install git+https://github.com/Kwabratseur/fimufit` then `fimufit-ui` | Python 3.9+ |
+| **One-click from source** | Download this repository, double-click `start_fimufit_windows.bat` (Windows) or `start_fimufit.command` (macOS), or run `./start_fimufit.sh` (Linux). The first start installs everything. | Python 3.10+ |
+| **pip** | `pip install git+https://github.com/Kwabratseur/fimufit` then `fimufit-ui` | Python 3.10+ |
 | **Server / NAS** | `docker compose up -d`, open `http://<server>:8765` | Docker |
 
 The browser opens by itself. Projects are saved in `~/fimufit` (change with `--data` or `FIMUFIT_HOME`).
