@@ -231,6 +231,54 @@ class TestCasesAPI:
             assert status["status"] == "done", status.get("error")
             assert status["result"]["params"][parameter] == pytest.approx(expected, rel=0.12)
 
+    def test_predict_data_scopes_for_individual_case(self, client):
+        p = client.post("/api/projects", json={"example": True, "multi_case": True}).json()
+        pid, case = p["id"], p["cases"][0]
+        response = client.patch(f"/api/projects/{pid}", json={
+            "filters": [{"column": "Blind", "op": "==", "value": 1}],
+        })
+        assert response.status_code == 200
+        for scope, expected_rows in (("case", 290), ("project", 390), ("original", 480)):
+            r = client.post(f"/api/projects/{pid}/simulate", json={
+                "case": case["id"], "mode": "free", "part": "all", "data_scope": scope,
+            })
+            assert r.status_code == 200, r.text
+            assert len(r.json()["chart"]["x"]) == expected_rows
+            assert r.json()["data_scope"] == scope
+
+    def test_combined_predict_merges_cases_and_reports_coverage(self, client):
+        p = client.post("/api/projects", json={"example": True, "multi_case": True}).json()
+        pid = p["id"]
+        r = client.post(f"/api/projects/{pid}/simulate", json={
+            "multi_case": True, "mode": "free", "part": "all", "data_scope": "original",
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert len(body["simulations"]) == 3
+        assert body["coverage"]["rows"] == 480
+        assert body["coverage"]["covered"] == 480
+        assert sum(v is not None for v in body["chart"]["series"]["Tobj"]) == 480
+        assert any(name.startswith("C1 ·") for name in body["chart"]["series"])
+        strict = client.post(f"/api/projects/{pid}/simulate", json={
+            "multi_case": True, "mode": "free", "part": "all", "data_scope": "original",
+            "input_sources": {"Psol": {"source": "dataset", "part": "train"}},
+        })
+        assert strict.status_code == 200, strict.text
+        assert strict.json()["strict_inputs"] is True
+        assert strict.json()["coverage"]["covered"] < 480
+
+        # An empty case filter must not silently assign those rows to another model.
+        closed = p["cases"][2]
+        client.patch(f"/api/projects/{pid}/cases/{closed['id']}", json={
+            "filters": [{"column": "Psol", "op": ">", "value": 9999}],
+        })
+        r = client.post(f"/api/projects/{pid}/simulate", json={
+            "multi_case": True, "mode": "free", "part": "all", "data_scope": "original",
+        })
+        assert r.status_code == 200, r.text
+        assert r.json()["coverage"]["uncovered"] > 0
+        assert sum(v is not None for v in r.json()["chart"]["series"]["Tobj"]) < 480
+
     def test_multi_case_example_requires_example_data(self, client):
         r = client.post("/api/projects", json={"name": "Invalid", "multi_case": True})
         assert r.status_code == 400

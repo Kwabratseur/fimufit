@@ -283,7 +283,7 @@ def case_fitter(p, case, extra_constants=None, df_override=None, filters_applied
         filter_info = dict(filter_info or {"kept": len(df), "removed": 0, "per_filter": []})
         original_rows = len(df) if original_rows is None else original_rows
     else:
-        original_rows = len(df)
+        original_rows = len(df) if original_rows is None else original_rows
         projected, project_info = project_filtered_df(p, df)
         filtered, case_info = dp.apply_filters(projected, filters)
         filter_info = {"kept": len(filtered), "removed": original_rows - len(filtered),
@@ -762,6 +762,159 @@ def sim_payload(mf, mode="free", horizon=1, part="all", params=None, extra=None,
         out["metrics_train"] = metrics(measured[1:mf.split_row], predicted[1:mf.split_row])
         out["metrics_test"] = metrics(measured[mf.split_row:], predicted[mf.split_row:])
     return out
+
+
+def _index_labels(index):
+    if isinstance(index, pd.DatetimeIndex):
+        return index.strftime("%Y-%m-%d %H:%M:%S").tolist()
+    return [str(t) for t in index]
+
+
+def _prediction_scope(p, case, scope):
+    """Return the dataframe and metadata for an explicit prediction scope."""
+    original = merged_df(p["id"])
+    if scope not in ("case", "project", "original"):
+        raise HTTPException(400, "Unknown data scope. Use case, project, or original.")
+    if case is None and scope == "case":
+        scope = "project"
+    if scope == "case":
+        base, info = filtered_merged_df(p["id"], case.get("filters", []))
+    elif scope == "project":
+        base, project_info = project_filtered_df(p, original)
+        _, case_info = dp.apply_filters(base, (case or {}).get("filters", []))
+        info = {"kept": len(base), "removed": len(original) - len(base),
+                "project": project_info, "case": case_info}
+    else:
+        base = original.copy()
+        projected, project_info = project_filtered_df(p, original)
+        _, case_info = dp.apply_filters(projected, (case or {}).get("filters", []))
+        info = {"kept": len(base), "removed": 0, "project": project_info, "case": case_info}
+    info["scope"] = scope
+    return base, info, original
+
+
+def case_prediction(p, case, body, scope="case"):
+    """Run one case on an explicit scope and retain its filter mask for merging."""
+    base, _, original = _prediction_scope(p, case, scope)
+    _, _, info = compile_model(case["model"]["text"])
+    allowed = set(info["inputs"])
+    body = dict(body)
+    body["input_sources"] = {k: v for k, v in (body.get("input_sources") or {}).items()
+                             if k in allowed}
+    simulation_base = base
+    if scope == "case":
+        # Keep the full project-filtered timeline for state continuity. The
+        # case filter becomes a mask for scoring and the visible output rows.
+        simulation_base, _ = project_filtered_df(p, original)
+    df = prediction_frame(p, body, base_df=simulation_base)
+    if scope == "case":
+        mf = case_fitter(p, case, df_override=df, filters_applied=False,
+                         original_rows=len(original))
+        filter_rows = True
+        case_mask = mf.case_row_mask
+    else:
+        mf = case_fitter(p, case, df_override=df, filters_applied=True,
+                         filter_info={"kept": len(df), "removed": 0, "per_filter": []},
+                         original_rows=len(df))
+        filter_rows = False
+        case_filtered, _ = dp.apply_filters(base, case.get("filters", []))
+        case_mask = pd.Series(base.index.isin(case_filtered.index), index=base.index).reindex(
+            mf.time_index, fill_value=False).to_numpy(dtype=bool)
+    strict = bool(df.attrs.get("strict_inputs"))
+    out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1),
+                      "all" if strict else body.get("part", "all"),
+                      extra=[c for c in body.get("extra", []) if c in mf.DF.columns],
+                      row_mask=mf.case_row_mask, filter_rows=filter_rows,
+                      include_split=not strict)
+    start, stop = out["start"], out["stop"]
+    mask_out = case_mask[start:stop]
+    if filter_rows:
+        mask_out = mask_out[np.asarray(mf.case_row_mask[start:stop], dtype=bool)]
+    out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
+    out["parameters"] = {k: mf.constants[k] for k in mf.constants}
+    out["filter_info"] = mf.case_filter_info
+    out["filter_info"]["scope"] = scope
+    out["inherited"] = mf.case_inherited
+    out["case_refs"] = getattr(mf, "case_refs", [])
+    out["case"] = {"id": case["id"], "name": case["name"], "number": case_number(p, case["id"])}
+    out["data_scope"] = scope
+    out["case_mask"] = mask_out.tolist()
+    return mf, out
+
+
+def multi_case_prediction(p, body):
+    """Run every case and merge matching rows into one prediction result."""
+    cases = p.get("cases") or []
+    if len(cases) < 2:
+        raise HTTPException(400, "Combined prediction needs at least two cases.")
+    scope = body.get("data_scope", "case")
+    if scope not in ("case", "project", "original"):
+        raise HTTPException(400, "Unknown data scope. Use case, project, or original.")
+    results = []
+    for case in cases:
+        mf, out = case_prediction(p, case, body, scope)
+        results.append((case, mf, out))
+    targets = {out["target"] for _, _, out in results}
+    if len(targets) != 1:
+        raise HTTPException(400, "Combined prediction requires the same target in every case.")
+    target = targets.pop()
+
+    # Show the whole selected scope, including rows not covered by any case.
+    original = merged_df(p["id"])
+    if scope == "project":
+        coverage_df, _ = project_filtered_df(p, original)
+    else:
+        coverage_df = original
+    x = _index_labels(coverage_df.index)
+    for _, _, out in results:
+        x.extend(v for v in out["chart"]["x"] if v not in x)
+    x = sorted(set(x))
+    positions = {v: i for i, v in enumerate(x)}
+    combined, coverage_count = [None] * len(x), [0] * len(x)
+    case_series, simulations = {}, []
+    for number, (case, mf, out) in enumerate(results, start=1):
+        label = f"C{number} · {case['name']}"
+        values = out["chart"]["series"].get(target) or []
+        mask = out.get("case_mask") or [True] * len(out["chart"]["x"])
+        series = [None] * len(x)
+        for j, (xv, value) in enumerate(zip(out["chart"]["x"], values)):
+            if j >= len(mask) or not mask[j] or value is None:
+                continue
+            k = positions[xv]
+            series[k] = value
+            coverage_count[k] += 1
+            if combined[k] is None:
+                combined[k] = value
+        case_series[f"{label} · {target}"] = series
+        simulations.append({
+            "id": case["id"], "name": case["name"], "number": number,
+            "chart": out["chart"], "metrics": out["metrics"], "outputs": out["outputs"],
+            "parameters": out.get("parameters", {}), "case_mask": mask,
+            "data_scope": scope,
+        })
+
+    measured_by_time = {}
+    if target in coverage_df.columns:
+        measured_by_time = dict(zip(_index_labels(coverage_df.index), coverage_df[target].tolist()))
+    measured = [measured_by_time.get(v) for v in x]
+    residual = [m - v if m is not None and v is not None else None
+                for m, v in zip(measured, combined)]
+    chart_series = {"__measured": measured, "__residual": residual, target: combined,
+                    **case_series}
+    covered = sum(v > 0 for v in coverage_count)
+    return clean({
+        "chart": {"x": x, "series": chart_series},
+        "metrics": metrics(np.asarray(measured, dtype=float), np.asarray(combined, dtype=float)),
+        "target": target, "outputs": [target, *case_series.keys()],
+        "simulations": simulations,
+        "coverage": {"rows": len(x), "covered": int(covered),
+                     "uncovered": int(len(x) - covered),
+                     "overlap": int(sum(v > 1 for v in coverage_count))},
+        "strict_inputs": any(out["strict_inputs"] for _, _, out in results),
+        "data_scope": scope, "case": {"id": "all", "name": "All cases", "number": None},
+        "ok": all(out["ok"] for _, _, out in results), "split_time": None,
+        "requested_part": body.get("part", "all"),
+    })
 
 
 # ---------------------------------------------------------------------- jobs
@@ -1448,33 +1601,30 @@ def create_app():
         body = await request.json()
         p = load(pid)
         try:
+            if body.get("multi_case"):
+                return clean(multi_case_prediction(p, body))
             cid = body.get("case")
-            case = None
             if cid:
                 case = case_entry(p, cid)
-                original = merged_df(pid)
-                base, case_info = filtered_merged_df(pid, case.get("filters", []))
-                df = prediction_frame(p, body, base_df=base)
-                mf = case_fitter(p, case, df_override=df, filters_applied=True,
-                                 filter_info=case_info, original_rows=len(original))
-            else:
-                df = prediction_frame(p, body)
-                mf = build_fitter(p, df_override=df)
+                mf, out = case_prediction(p, case, body, body.get("data_scope", "case"))
+                return clean(out)
+            scope = body.get("data_scope", "project")
+            if scope == "case":
+                scope = "project"
+            base, _, _ = _prediction_scope(p, None, scope)
+            df = prediction_frame(p, body, base_df=base)
+            mf = build_fitter(p, df_override=df)
             strict = bool(df.attrs.get("strict_inputs"))
             out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1),
                               "all" if strict else body.get("part", "all"),
                               extra=[c for c in body.get("extra", []) if c in mf.DF.columns],
-                              row_mask=getattr(mf, "case_row_mask", None) if cid else None,
-                              filter_rows=bool(cid), include_split=not strict)
+                              row_mask=None, filter_rows=False, include_split=not strict)
         except (KeyError, TypeError) as exc:
             raise HTTPException(400, f"The model could not run: {exc}")
         out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
         out["parameters"] = {k: mf.constants[k] for k in mf.constants}
         out["case_refs"] = getattr(mf, "case_refs", [])
-        if cid:
-            out["case"] = {"id": cid, "name": case["name"], "number": case_number(p, cid)}
-            out["filter_info"] = getattr(mf, "case_filter_info", {})
-            out["inherited"] = getattr(mf, "case_inherited", {})
+        out["data_scope"] = scope
         return clean(out)
 
     @app.get("/api/projects/{pid}/simulate.csv")

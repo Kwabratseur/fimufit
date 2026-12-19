@@ -64,7 +64,7 @@ for a password; any user name works). The Docker setup does this already.
    chronological (one active case) and parallel dependency-aware execution, with the same fit-mode choice;
    dependents wait for fresh dependencies. Sensitivity sweeps use the same case mask as fitting.
 5. **Results** — all cases, parameters, intermediate simulations, and input data in one interactive chart; click legend entries to toggle traces.
-6. **Predict** — choose a case and, for every model input, use the trained/test/whole dataset or generate a profile directly on the page. Period-limited inputs are strict: only the overlap of the requested output period and all input coverage is simulated, disjoint periods give an error, and generated profiles are not extrapolated. Free-running simulation or *n*-steps-ahead forecasts are available, with error figures. Export includes a case-aware Python script that reruns the complete chain and writes per-case CSV results.
+6. **Predict** — choose one case, the project model, or **All cases · combined**. The data-scope selector distinguishes **Case-filtered data**, **Project-filtered data**, and **Original merged data** (every merged row, including rows removed by filters). Period and input-source labels refer to the selected scope, so “whole selected data” is never confused with the original whole dataset. Combined Predict runs each case with its own model and inputs, merges matching rows into one result, colors the case parts, and reports uncovered/overlapping rows. For every input, choose a period within that scope or generate a profile directly on the page. Period-limited inputs are strict: only the overlap of the requested output period and all input coverage is simulated, disjoint periods give an error, and generated profiles are not extrapolated. Free-running simulation or *n*-steps-ahead forecasts are available, with error figures. Export includes a case-aware Python script that reruns the complete chain and writes per-case CSV results.
 
 ## Writing a model
 
@@ -130,6 +130,9 @@ mask = dp.outlier_mask(df["Tenv"], method="outlier_mad", threshold=3.0)
   with `&C1_U`/`&C1_C` dependencies shown directly between models in one integrated SVG.
 * Case simulation and fitting preserve the full time grid and mask excluded rows from the score;
   sensitivity sweeps use the same mask. Strict Predict input-source selection is unchanged.
+* Predict now offers a combined multi-case result with colored model parts and explicit
+  case-filtered, project-filtered, and original-merged data scopes. Individual cases can also run
+  on the broader original dataset rather than only their filtered training rows.
 
 ## Changes in 0.5.0
 
