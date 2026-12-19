@@ -339,3 +339,29 @@ main, .file-card, .panel, .file-card .inner { min-width: 0; }
 .gen-col { border: 1.5px solid var(--rule-2); border-radius: var(--r-md); padding: .65rem .8rem; background: var(--paper); }
 .gen-steps { margin-top: .6rem; max-width: 34rem; }
 .gen-steps input { width: 7rem; }
+
+/* ---------- filters & cases ---------- */
+.filter-row { flex-wrap: wrap; }
+.filter-rows:empty { display: none; }
+
+/* ---------- per-case models and raw outlier settings ---------- */
+.case-model { border-left: 4px solid var(--model); }
+.case-model + .case-model { margin-top: 1.5rem; }
+.raw-outliers select { min-width: 8rem; }
+tr.linked { background: color-mix(in srgb, var(--model) 8%, transparent); }
+.tag.linked { color: var(--model); border-color: var(--model); }
+.slider.linked { background: color-mix(in srgb, var(--model) 8%, transparent); border-radius: var(--r-sm); padding: .35rem; }
+.batch-status { display: grid; gap: .25rem; margin-top: 1rem; }
+.batch-case { padding: .35rem 0; border-bottom: 1px solid var(--rule-2); }
+.integrated-flow { display: grid; gap: .75rem; }
+.integrated-case-chain { border: 1px solid var(--rule-2); border-radius: var(--r-md); padding: .8rem; overflow-x: auto; }
+.integrated-case-chain h3 { margin-top: 0; }
+.integrated-case-chain svg { min-width: 42rem; }
+.flow-case { border: 1.5px solid var(--rule-2); border-radius: var(--r-md); padding: .8rem; }
+.flow-case-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(12rem, 1fr); gap: 1rem; align-items: start; }
+.flow-results { border-left: 1.5px solid var(--rule-2); padding-left: 1rem; }
+.flow-results h4 { margin-top: 0; }
+.flow-params { display: flex; gap: .35rem; font-size: .85rem; }
+.flow-dependencies { margin-bottom: .5rem; }
+.flow-connector { text-align: center; color: var(--model); font-size: .85rem; line-height: 1.2; }
+@media (max-width: 800px) { .flow-case-grid { grid-template-columns: 1fr; } .flow-results { border-left: 0; padding-left: 0; } }

@@ -105,6 +105,21 @@ def test_compile_model():
     assert ldict["Qtr"](10.0, 20.0, 2.0) == pytest.approx((10 - 20) * 0.001 / 2)
 
 
+def test_case_qualified_parameter_reference():
+    lmap, ldict, info = compile_model("y = x + &C2_kUr")
+    assert lmap["y"] == ["x", "&C2_kUr"]
+    assert info["inputs"] == ["x"]
+    assert info["case_refs"] == ["&C2_kUr"]
+    assert ldict["y"](2.0, 5.0) == 7.0
+
+    mf = MultiFitter(model="y = x + &C2_kUr")
+    mf.loadData(pd.DataFrame({"x": [1.0, 2.0, 3.0]}))
+    mf.loadConstants({"&C2_kUr": 5.0})
+    result = mf.run(outputs=["y"])
+    assert result["ok"]
+    assert result["y"].tolist() == [1.0, 6.0, 7.0]
+
+
 @pytest.mark.parametrize("bad", ["x = __import__('os')", "x = a.b", "x = [1, 2]", "x = 'text'",
                                  "x = open(1)", "x = (lambda: 1)()", "nonsense"])
 def test_model_rejects_unsafe(bad):
@@ -204,3 +219,45 @@ def test_fit_reports_uncertainty():
         assert lo < res["params"][name] < hi and 0 < u["se"][name] < 0.2 * true
     assert u["corr"][0][0] == pytest.approx(1.0) and abs(u["corr"][0][1]) <= 1.0
     assert np.isfinite(u["aic"]) and u["bic"] > u["aic"]
+
+
+# ---------------------------------------------------------------- row_mask (cases, issue #11)
+def test_row_mask_excludes_rows_from_score():
+    """row_mask: simulation runs through all rows, but masked-out rows get NaN residuals
+    so they do not count toward the score. Time continuity is preserved."""
+    data = _synthetic(n=200)
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(data)
+    mf.loadConstants({"U": 4.0, "C": 300.0})  # the true values
+
+    # Full score vs half-masked score
+    full = mf.run(err="Tobj")
+    mask = np.zeros(len(data), dtype=bool)
+    mask[:100] = True  # only first half counts
+    half = mf.run(err="Tobj", row_mask=mask)
+
+    # Masked-out rows have NaN residuals
+    assert np.isnan(half["residual"][100:]).all()
+    assert np.isfinite(half["residual"][1:100]).all()
+    # Masked-in rows have the same residuals as the full run (time continuity preserved)
+    assert np.allclose(half["residual"][1:100], full["residual"][1:100], equal_nan=True)
+    # Scores differ: full uses all rows, half uses only the first half
+    from mufit.main import score
+    assert score(half["residual"], "rmse") != score(full["residual"], "rmse")
+
+
+def test_row_mask_fit_only_uses_matching_rows():
+    """Fitting with a row_mask recovers parameters from the matching subset."""
+    data = _synthetic(n=300)
+    mf = MultiFitter(model=THERMAL)
+    mf.dt = 60.0
+    mf.loadData(data)
+    mf.loadConstants({"U": 2.0, "C": 500.0})
+    # Fit only on the first half; the mask must not break time continuity
+    mask = np.zeros(len(data), dtype=bool)
+    mask[:150] = True
+    res = mf.fit("Tobj", method="least_squares",
+                 bounds={"U": [0.5, 20], "C": [50, 2000]}, row_mask=mask)
+    assert res["params"]["U"] == pytest.approx(4.0, rel=0.15)
+    assert res["params"]["C"] == pytest.approx(300.0, rel=0.15)
