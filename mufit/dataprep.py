@@ -22,6 +22,8 @@ LONG_VALUES = ("state", "value", "waarde", "val")
 AGGS = ("mean", "sum", "last", "first", "max", "min", "median")
 FILLS = ("interpolate", "ffill", "none")
 TRANSFORMS = ("none", "diff", "rate")
+FILTER_OPS = ("<", "<=", ">", ">=", "==", "!=", "between", "outlier_z", "outlier_iqr", "outlier_mad")
+OUTLIER_METHODS = ("outlier_z", "outlier_iqr", "outlier_mad")
 
 
 def decode(raw):
@@ -458,3 +460,144 @@ def _f(v):
     except (TypeError, ValueError):
         return None
     return None if (v != v or v in (float("inf"), float("-inf"))) else v
+
+
+# ------------------------------------------------------------------ row filters (issues #11, #12)
+def _compare(s, op, value):
+    """! Boolean mask: which rows of series s satisfy `s op value`."""
+    if op == "<":
+        return s < value
+    if op == "<=":
+        return s <= value
+    if op == ">":
+        return s > value
+    if op == ">=":
+        return s >= value
+    if op == "==":
+        return s == value
+    if op == "!=":
+        return s != value
+    if op == "between":
+        lo, hi = value
+        return (s >= lo) & (s <= hi)
+    raise ValueError(f"Unknown filter operator '{op}'")
+
+
+def outlier_mask(s, method="outlier_z", threshold=3.0):
+    """! Boolean mask marking outliers in a numeric series.
+
+    Methods:
+    - ``outlier_z``    |x - mean| / std > threshold (classic z-score)
+    - ``outlier_iqr``  outside [Q1 - threshold*IQR, Q3 + threshold*IQR] (Tukey fences)
+    - ``outlier_mad``  |x - median| / (1.4826 * MAD) > threshold (robust to existing outliers)
+
+    NaN values are never marked as outliers.
+    """
+    x = pd.to_numeric(s, errors="coerce")
+    valid = x.notna()
+    if valid.sum() < 4:
+        return pd.Series(False, index=s.index)
+    v = x[valid]
+    if method == "outlier_z":
+        std = v.std()
+        if std == 0 or not np.isfinite(std):
+            return pd.Series(False, index=s.index)
+        score = (v - v.mean()).abs() / std
+    elif method == "outlier_iqr":
+        q1, q3 = v.quantile(0.25), v.quantile(0.75)
+        iqr = q3 - q1
+        if iqr == 0:
+            return pd.Series(False, index=s.index)
+        score = pd.Series(np.nan, index=v.index)
+        below = v < (q1 - threshold * iqr)
+        above = v > (q3 + threshold * iqr)
+        result = pd.Series(False, index=s.index)
+        result[v.index[below | above]] = True
+        return result
+    elif method == "outlier_mad":
+        med = v.median()
+        mad = (v - med).abs().median()
+        if mad == 0:
+            return pd.Series(False, index=s.index)
+        score = (v - med).abs() / (1.4826 * mad)
+    else:
+        raise ValueError(f"Unknown outlier method '{method}'. Use one of: {', '.join(OUTLIER_METHODS)}")
+    result = pd.Series(False, index=s.index)
+    result[v.index[score > threshold]] = True
+    return result
+
+
+def apply_filters(df, filters):
+    """! Apply a list of row filters to a DataFrame. Returns (filtered_df, info).
+
+    Each filter is a dict: {"column": str, "op": str, "value": number|[lo,hi], "threshold": number}
+    - Comparison ops ("<", "<=", ">", ">=", "==", "!=", "between") keep matching rows.
+    - Outlier ops ("outlier_z", "outlier_iqr", "outlier_mad") REMOVE outlier rows.
+    Rows where the column is NaN are kept for comparison ops (the model may not need that column)
+    but are kept for outlier ops as well (NaN is not an outlier).
+    All filters are combined with AND.
+
+    @return (filtered DataFrame, {"kept": int, "removed": int, "per_filter": [...]})
+    """
+    if not filters:
+        return df, {"kept": len(df), "removed": 0, "per_filter": []}
+    mask = pd.Series(True, index=df.index)
+    per_filter = []
+    for f in filters:
+        col = f.get("column")
+        op = f.get("op", "<")
+        if col not in df.columns:
+            per_filter.append({"filter": f, "error": f"Column '{col}' not found"})
+            continue
+        s = pd.to_numeric(df[col], errors="coerce")
+        if op in OUTLIER_METHODS:
+            threshold = float(f.get("threshold") or (1.5 if op == "outlier_iqr" else 3.0))
+            outliers = outlier_mask(s, op, threshold)
+            mask &= ~outliers
+            per_filter.append({"filter": f, "removed": int(outliers.sum())})
+        else:
+            value = f.get("value")
+            if op == "between":
+                value = [float(value[0]), float(value[1])] if isinstance(value, (list, tuple)) else [float(f.get("lo", 0)), float(f.get("hi", 1))]
+            else:
+                value = float(value)
+            # NaN rows: keep them (the filter column may not be a model input)
+            m = _compare(s, op, value) | s.isna()
+            mask &= m
+            per_filter.append({"filter": f, "removed": int((~m).sum())})
+    filtered = df[mask]
+    return filtered, {"kept": len(filtered), "removed": int(len(df) - len(filtered)), "per_filter": per_filter}
+
+
+def filter_summary(df, filters):
+    """! How many rows each filter removes, without actually filtering. For the UI preview."""
+    _, info = apply_filters(df, filters)
+    return info
+
+
+def filter_mask(df, filters):
+    """! Boolean mask (True = keep) for a list of filters, without filtering the DataFrame.
+
+    Use this with MultiFitter.run(row_mask=...) to fit on a subset of rows while the
+    simulation still runs through all rows (preserving time continuity for states).
+    """
+    if not filters:
+        return np.ones(len(df), dtype=bool)
+    mask = pd.Series(True, index=df.index)
+    for f in filters:
+        col = f.get("column")
+        op = f.get("op", "<")
+        if col not in df.columns:
+            continue
+        s = pd.to_numeric(df[col], errors="coerce")
+        if op in OUTLIER_METHODS:
+            threshold = float(f.get("threshold") or (1.5 if op == "outlier_iqr" else 3.0))
+            mask &= ~outlier_mask(s, op, threshold)
+        else:
+            value = f.get("value")
+            if op == "between":
+                value = [float(value[0]), float(value[1])] if isinstance(value, (list, tuple)) else [float(f.get("lo", 0)), float(f.get("hi", 1))]
+            else:
+                value = float(value)
+            mask &= _compare(s, op, value) | s.isna()
+    return mask.to_numpy(dtype=bool)

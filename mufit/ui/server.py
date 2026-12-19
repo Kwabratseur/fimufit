@@ -112,8 +112,61 @@ def new_project(name):
          "targets": {}, "order": [], "merge": {"interval": None, "start": None, "end": None, "gap_limit": 12},
          "merged": None,
          "model": {"text": EXAMPLE_MODEL, "target": None, "params": {}, "fixed": {}, "initial": {}},
-         "split": 0.7, "fit": None}
+         "split": 0.7, "fit": None,
+         "filters": [], "cases": []}
     return save(p)
+
+
+def new_case(p, name, filters=None):
+    """Create a case dict with its own model copy and filter set."""
+    cid = uuid.uuid4().hex[:10]
+    return {"id": cid, "name": name or f"Case {len(p.get('cases', [])) + 1}",
+            "filters": filters or [],
+            "model": {"text": p["model"]["text"], "target": p["model"].get("target"),
+                      "params": json.loads(json.dumps(p["model"].get("params", {}))),
+                      "fixed": dict(p["model"].get("fixed", {})),
+                      "initial": dict(p["model"].get("initial", {}))},
+            "fit": None, "uses": []}
+
+
+def case_entry(p, cid):
+    for c in p.get("cases", []):
+        if c["id"] == cid:
+            return c
+    raise HTTPException(404, "Unknown case")
+
+
+def filtered_merged_df(pid, filters):
+    """The merged dataset with row filters applied."""
+    df = merged_df(pid)
+    if not filters:
+        return df, {"kept": len(df), "removed": 0, "per_filter": []}
+    return dp.apply_filters(df, filters)
+
+
+def case_fitter(p, case, extra_constants=None):
+    """MultiFitter for one case. The simulation runs on the FULL merged dataset (preserving
+    time continuity for state-space models); the case's filters produce a row_mask so only
+    matching rows count toward the fit score. Fitted parameters from cases in "uses" are
+    loaded as fixed constants (parameter inheritance)."""
+    df = merged_df(p["id"])
+    filters = case.get("filters", [])
+    mask = dp.filter_mask(df, filters)
+    finfo = {"kept": int(mask.sum()), "removed": int((~mask).sum()), "per_filter": []}
+    inherited = {}
+    for used_id in case.get("uses", []):
+        used = case_entry(p, used_id)
+        if used.get("fit") and used["fit"].get("params"):
+            inherited.update(used["fit"]["params"])
+    if extra_constants:
+        inherited.update(extra_constants)
+    mf = build_fitter(p, model_override=case["model"])
+    if inherited:
+        mf.loadConstants(inherited)
+    mf.case_filter_info = finfo
+    mf.case_inherited = inherited
+    mf.case_row_mask = mask
+    return mf
 
 
 def merged_df(pid):
@@ -212,15 +265,19 @@ def model_summary(p, df=None):
             "no_initial": no_initial, "warnings": warnings, "columns": cols}
 
 
-def build_fitter(p, params=None):
-    """MultiFitter with the project's model, parameters and merged data (cleaned for simulation)."""
-    df = merged_df(p["id"])
-    s = model_summary(p, df)
+def build_fitter(p, params=None, model_override=None, df_override=None):
+    """MultiFitter with the project's model, parameters and merged data (cleaned for simulation).
+
+    model_override  use this model dict instead of p["model"] (for cases)
+    df_override     use this DataFrame instead of the merged data (for filtered cases)
+    """
+    df = df_override if df_override is not None else merged_df(p["id"])
+    m = model_override if model_override is not None else p["model"]
+    s = model_summary({**p, "model": m}, df)
     if s["missing"]:
         raise HTTPException(400, s["warnings"][0])
     if not s["target"]:
         raise HTTPException(400, "Pick which measured column the model should match.")
-    m = p["model"]
     mf = MultiFitter(model=m["text"])
     need = [i for i in s["info"]["inputs"] if i != "dt"]
     data = dp.trim_to_complete(df, need) if need else df
@@ -355,7 +412,8 @@ def create_app():
     def info():
         from .. import __version__
         return {"version": __version__, "methods": METHODS, "home": str(home()),
-                "aggs": dp.AGGS, "fills": dp.FILLS, "transforms": dp.TRANSFORMS}
+                "aggs": dp.AGGS, "fills": dp.FILLS, "transforms": dp.TRANSFORMS,
+                "filter_ops": dp.FILTER_OPS, "outlier_methods": dp.OUTLIER_METHODS}
 
     # ---- projects
     @app.get("/api/projects")
@@ -396,7 +454,7 @@ def create_app():
     async def patch_project(pid: str, request: Request):
         body = await request.json()
         p = load(pid)
-        for key in ("name", "targets", "order", "merge", "split"):
+        for key in ("name", "targets", "order", "merge", "split", "filters"):
             if key in body:
                 p[key] = body[key]
         if "model" in body:
@@ -639,6 +697,180 @@ def create_app():
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", load(pid)["name"])
         return Response(df.to_csv(), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="{name}_merged.csv"'})
+
+    # ---- filters & cases (issues #11, #12)
+    @app.post("/api/projects/{pid}/filters/preview")
+    async def filters_preview(pid: str, request: Request):
+        """How many rows survive a set of filters, plus a chart of the filtered data."""
+        body = await request.json()
+        p = load(pid)
+        df = merged_df(pid)
+        filtered, info = dp.apply_filters(df, body.get("filters") or [])
+        return clean({"info": info, "chart": series_payload(filtered),
+                      "stats": dp.stats(filtered), "columns": list(df.columns),
+                      "ops": dp.FILTER_OPS, "outlier_methods": dp.OUTLIER_METHODS})
+
+    @app.get("/api/projects/{pid}/cases")
+    def list_cases(pid: str):
+        p = load(pid)
+        return clean({"cases": p.get("cases", []), "filters": p.get("filters", [])})
+
+    @app.post("/api/projects/{pid}/cases")
+    async def create_case(pid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        case = new_case(p, body.get("name"), body.get("filters"))
+        if body.get("model"):
+            case["model"].update(body["model"])
+        case["uses"] = [u for u in (body.get("uses") or []) if u != case["id"]]
+        p.setdefault("cases", []).append(case)
+        save(p)
+        return clean(case)
+
+    @app.get("/api/projects/{pid}/cases/chain")
+    def case_chain(pid: str):
+        """Dependency overview: cases as nodes, parameter inheritance as edges.
+        Returns nodes (top to bottom = fit order) and edges for a rotated diagram."""
+        p = load(pid)
+        cases = p.get("cases", [])
+        nodes = [{"id": c["id"], "name": c["name"],
+                  "filters": len(c.get("filters", [])),
+                  "fitted": bool(c.get("fit")),
+                  "params": list((c.get("fit") or {}).get("params", {}).keys()),
+                  "target": c["model"].get("target")} for c in cases]
+        edges = []
+        for c in cases:
+            for u in c.get("uses", []):
+                edges.append({"from": u, "to": c["id"]})
+        # topological fit order: cases with no un-fitted dependencies first
+        order, seen = [], set()
+        remaining = {c["id"]: c for c in cases}
+        while remaining:
+            ready = [cid for cid, c in remaining.items()
+                     if all(u in seen or u not in remaining for u in c.get("uses", []))]
+            if not ready:  # cycle: just take the first
+                ready = [next(iter(remaining))]
+            for cid in ready:
+                order.append(cid)
+                seen.add(cid)
+                del remaining[cid]
+        return clean({"nodes": nodes, "edges": edges, "order": order})
+
+    @app.get("/api/projects/{pid}/cases/{cid}")
+    def get_case(pid: str, cid: str):
+        p = load(pid)
+        return clean(case_entry(p, cid))
+
+    @app.patch("/api/projects/{pid}/cases/{cid}")
+    async def update_case(pid: str, cid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        case = case_entry(p, cid)
+        for key in ("name", "filters", "uses"):
+            if key in body:
+                case[key] = body[key]
+        if "model" in body:
+            case["model"].update(body["model"])
+        case["uses"] = [u for u in case.get("uses", []) if u != cid]
+        save(p)
+        return clean(case)
+
+    @app.delete("/api/projects/{pid}/cases/{cid}")
+    def delete_case(pid: str, cid: str):
+        p = load(pid)
+        case_entry(p, cid)
+        p["cases"] = [c for c in p["cases"] if c["id"] != cid]
+        for c in p["cases"]:  # remove references to the deleted case
+            c["uses"] = [u for u in c.get("uses", []) if u != cid]
+        save(p)
+        return {"ok": True}
+
+    @app.post("/api/projects/{pid}/cases/{cid}/preview")
+    async def case_preview(pid: str, cid: str):
+        """Filtered data chart + filter stats for one case."""
+        p = load(pid)
+        case = case_entry(p, cid)
+        df, info = filtered_merged_df(pid, case.get("filters", []))
+        return clean({"info": info, "chart": series_payload(df), "stats": dp.stats(df),
+                      "rows": len(df)})
+
+    @app.post("/api/projects/{pid}/cases/{cid}/simulate")
+    async def case_simulate(pid: str, cid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        case = case_entry(p, cid)
+        mf = case_fitter(p, case)
+        try:
+            out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1), body.get("part", "all"))
+        except (KeyError, TypeError) as exc:
+            raise HTTPException(400, f"The model could not run: {exc}")
+        out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
+        out["filter_info"] = mf.case_filter_info
+        out["inherited"] = mf.case_inherited
+        return clean(out)
+
+    @app.post("/api/projects/{pid}/cases/{cid}/fit")
+    async def case_fit(pid: str, cid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        case = case_entry(p, cid)
+        mf = case_fitter(p, case)
+        if mf.case_filter_info["kept"] < 3:
+            raise HTTPException(400, f"Case '{case['name']}' has too little data after filtering "
+                                     f"({mf.case_filter_info['kept']} rows match). Loosen the filters.")
+        s = mf.summary
+        to_fit = [k for k, v in s["params"].items()
+                  if v.get("fit", True) and case["model"]["params"].get(k, {}).get("fit", True)
+                  and k not in mf.case_inherited]
+        if not to_fit:
+            raise HTTPException(400, "Tick at least one parameter to fit (parameters inherited from used cases are already fixed).")
+        mf.setSolveList(Array=to_fit)
+        method = body.get("method", "differential_evolution")
+        if method not in METHODS:
+            raise HTTPException(400, "Unknown method")
+        bounds = {}
+        for k in to_fit:
+            pr = case["model"]["params"].get(k, {})
+            if pr.get("lo") is not None and pr.get("hi") is not None:
+                bounds[k] = [float(pr["lo"]), float(pr["hi"])]
+        if len(bounds) != len(to_fit):
+            if method in ("differential_evolution", "grid") or bounds:
+                raise HTTPException(400, "Set a lower and upper bound for every parameter you fit.")
+            bounds = None
+        jid = uuid.uuid4().hex[:12]
+        job = {"id": jid, "project": p["id"], "case": cid, "status": "running", "evals": 0, "best": None,
+               "params": {}, "history": [], "started": time.time(), "cancel": False, "result": None,
+               "error": None, "method": method, "maxiter": int(body.get("maxiter") or 100)}
+
+        def progress(n, best, params):
+            job["evals"], job["best"], job["params"] = n, best, params
+            if n % 5 == 0 or n < 50:
+                job["history"].append([n, best])
+            return job["cancel"]
+
+        def work():
+            try:
+                res = mf.fit(mf.target, method=method, bounds=bounds, metric=body.get("metric", "rmse"),
+                             start=0, stop=mf.split_row, maxiter=job["maxiter"], progress=progress,
+                             reset_every=None if body.get("mode", "free") == "free" else int(body.get("horizon") or 1),
+                             row_mask=mf.case_row_mask[:mf.split_row])
+                q = load(p["id"])
+                c = case_entry(q, cid)
+                for k, v in res["params"].items():
+                    c["model"]["params"].setdefault(k, {})["value"] = v
+                res.pop("history", None)
+                c["fit"] = clean({**res, "finished": time.time(), "fitted": to_fit, "bounds": bounds,
+                                  "filter_info": mf.case_filter_info, "inherited": mf.case_inherited})
+                save(q)
+                job["result"] = c["fit"]
+                job["status"] = "cancelled" if res["cancelled"] else "done"
+            except Exception as exc:
+                job["status"], job["error"] = "error", str(exc)
+
+        with JOBS_LOCK:
+            JOBS[jid] = job
+        threading.Thread(target=work, daemon=True).start()
+        return {k: v for k, v in job.items() if k != "cancel"}
 
     # ---- model
     @app.post("/api/projects/{pid}/model/check")

@@ -310,8 +310,8 @@ function renderData(main) {
     return;
   }
   main.append(h("h2", {}, "Files"), ...p.files.map((f) => fileCard(f)));
-  S.sections = { board: mappingBoard(), align: alignPanel(), merge: mergePanel() };
-  main.append(S.sections.board, S.sections.align, S.sections.merge);
+  S.sections = { board: mappingBoard(), align: alignPanel(), merge: mergePanel(), filters: filterPanel(), cases: casesPanel() };
+  main.append(S.sections.board, S.sections.align, S.sections.merge, S.sections.filters, S.sections.cases);
   main.append(nextBar(p.merged ? `${p.merged.rows.toLocaleString()} rows, every ${fmtDuration(p.merged.interval)}` : "Merge the data to continue",
     "Continue to Model", "model", !!p.merged));
 }
@@ -648,6 +648,239 @@ function mergePanel() {
     chartBox, statsBox);
 }
 
+// ---- filters & cases (issues #11, #12): conditional row filters, outlier removal, cases with own models
+const FILTER_OP_LABELS = {
+  "<": "< less than", "<=": "≤ at most", ">": "> greater than", ">=": "≥ at least",
+  "==": "= equals", "!=": "≠ not equal", "between": "between … and …",
+  "outlier_z": "remove outliers (z-score)", "outlier_iqr": "remove outliers (IQR)", "outlier_mad": "remove outliers (robust MAD)",
+};
+const OUTLIER_OPS = ["outlier_z", "outlier_iqr", "outlier_mad"];
+
+function filterPanel() {
+  const p = S.project;
+  const panel = h("section", { class: "panel" });
+  if (!p.merged) return panel;
+  const cols = p.merged.columns || [];
+  const filters = p.filters || [];
+  const resultBox = h("div", {});
+  const chartBox = h("div", { class: "plot short", hidden: true });
+  const rowsBox = h("div", { class: "filter-rows" });
+
+  const preview = debounce(async () => {
+    try {
+      const r = await api("POST", `/api/projects/${p.id}/filters/preview`, { filters });
+      const info = r.info;
+      resultBox.replaceChildren(
+        h("div", { class: "note " + (info.removed > 0 ? "warn" : "good") },
+          h("p", {}, `${info.kept.toLocaleString()} of ${(info.kept + info.removed).toLocaleString()} rows kept` +
+            (info.removed > 0 ? ` · ${info.removed.toLocaleString()} removed` : ""))),
+        ...info.per_filter.filter((f) => f.error).map((f) => h("div", { class: "note bad" }, f.error)));
+      chartBox.hidden = false;
+      drawStack(chartBox, r.chart, Object.keys(r.chart.series));
+    } catch (e) { resultBox.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+  }, 300);
+
+  function drawRows() {
+    rowsBox.replaceChildren(...filters.map((f, i) => {
+      const isOutlier = OUTLIER_OPS.includes(f.op);
+      const colSel = h("select", { "aria-label": "Column", onchange: (e) => { f.column = e.target.value; save(); } },
+        cols.map((c) => h("option", { value: c, selected: c === f.column }, c)));
+      const opSel = h("select", { "aria-label": "Condition", onchange: (e) => { f.op = e.target.value; drawRows(); save(); } },
+        Object.entries(FILTER_OP_LABELS).map(([v, l]) => h("option", { value: v, selected: v === f.op }, l)));
+      let valInput;
+      if (isOutlier) {
+        valInput = h("input", { type: "number", step: "any", value: f.threshold ?? (f.op === "outlier_iqr" ? 1.5 : 3.0),
+          style: { width: "5rem" }, "aria-label": "Threshold",
+          oninput: (e) => { f.threshold = +e.target.value; save(); } });
+      } else if (f.op === "between") {
+        valInput = h("span", { class: "row center", style: { gap: ".3rem" } },
+          h("input", { type: "number", step: "any", value: (f.value || [0, 1])[0], style: { width: "6rem" }, "aria-label": "From",
+            oninput: (e) => { f.value = [+e.target.value, (f.value || [0, 1])[1]]; save(); } }),
+          h("span", {}, "and"),
+          h("input", { type: "number", step: "any", value: (f.value || [0, 1])[1], style: { width: "6rem" }, "aria-label": "To",
+            oninput: (e) => { f.value = [(f.value || [0, 1])[0], +e.target.value]; save(); } }));
+      } else {
+        valInput = h("input", { type: "number", step: "any", value: f.value ?? 0, style: { width: "7rem" }, "aria-label": "Value",
+          oninput: (e) => { f.value = +e.target.value; save(); } });
+      }
+      return h("div", { class: "row center filter-row", style: { gap: ".4rem", marginBottom: ".3rem" } },
+        h("span", { class: "muted" }, "Keep rows where"),
+        colSel, opSel,
+        isOutlier ? h("span", { class: "muted" }, "threshold") : null,
+        valInput,
+        h("button", { class: "danger small", "aria-label": "Remove filter", onclick: () => { filters.splice(i, 1); drawRows(); save(); } }, "✕"));
+    }));
+  }
+
+  async function save() {
+    try {
+      S.project = await api("PATCH", `/api/projects/${p.id}`, { filters });
+      preview();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  panel.append(
+    h("h2", {}, "Filter rows"),
+    h("p", { class: "muted" }, "Keep only the rows you want to model: night time (solar = 0), a temperature range, … Or remove outliers: sensor spikes that would distort the fit. Filters here apply to the whole project; cases below can have their own."),
+    rowsBox,
+    h("div", { class: "row", style: { marginTop: ".4rem" } },
+      h("button", { class: "ghost small", onclick: () => {
+        filters.push({ column: cols[0], op: "<", value: 0 }); drawRows(); save();
+      } }, "+ Condition"),
+      h("button", { class: "ghost small", onclick: () => {
+        filters.push({ column: cols[0], op: "outlier_z", threshold: 3.0 }); drawRows(); save();
+      } }, "+ Outlier removal")),
+    resultBox, chartBox);
+  drawRows();
+  if (filters.length) preview();
+  return panel;
+}
+
+function casesPanel() {
+  const p = S.project;
+  const panel = h("section", { class: "panel" });
+  if (!p.merged) return panel;
+  const cols = p.merged.columns || [];
+  const cases = p.cases || [];
+  const listBox = h("div", {});
+  const chainBox = h("div", { class: "diagram" });
+
+  async function refresh() {
+    S.project = await api("GET", `/api/projects/${p.id}`);
+    drawList();
+    drawChain();
+  }
+
+  function drawList() {
+    const allCases = S.project.cases || [];
+    listBox.replaceChildren(...allCases.map((c) => {
+      const filterTags = (c.filters || []).map((f) => h("span", { class: "tag" },
+        `${f.column} ${FILTER_OP_LABELS[f.op] ? FILTER_OP_LABELS[f.op].split(" ")[0] : f.op} ${f.value ?? f.threshold ?? ""}`));
+      const usesTags = (c.uses || []).map((u) => {
+        const used = allCases.find((x) => x.id === u);
+        return used ? h("span", { class: "tag ok" }, `uses ${used.name}`) : null;
+      });
+      return h("div", { class: "row center", style: { padding: ".4rem 0", borderBottom: "1px solid var(--rule-2)" } },
+        h("div", {},
+          h("strong", {}, c.name),
+          c.fit ? h("span", { class: "tag ok", style: { marginLeft: ".4rem" } }, "fitted") : null,
+          h("div", { class: "facts", style: { marginTop: ".2rem" } }, filterTags, usesTags)),
+        h("span", { class: "spacer" }),
+        h("button", { class: "ghost small", onclick: () => editCase(c) }, "Edit"),
+        h("button", { class: "danger small", onclick: async () => {
+          if (!confirm(`Delete case "${c.name}"?`)) return;
+          await api("DELETE", `/api/projects/${p.id}/cases/${c.id}`);
+          refresh();
+        } }, "Delete"));
+    }));
+    if (!allCases.length) listBox.replaceChildren(h("p", { class: "muted" },
+      "No cases yet. A case is a named subset of your data (e.g. only night rows) with its own model and parameters. Fit the simple cases first, then let later cases reuse their parameters."));
+  }
+
+  async function drawChain() {
+    if (!(S.project.cases || []).length) { chainBox.replaceChildren(); return; }
+    try {
+      const chain = await api("GET", `/api/projects/${p.id}/cases/chain`);
+      const nodes = chain.nodes, order = chain.order;
+      if (!nodes.length) { chainBox.replaceChildren(); return; }
+      // vertical layout: fit order top to bottom, results to the right
+      const rowH = 56, boxW = 180, boxH = 36, W = 520, H = order.length * rowH + 20;
+      const pos = {};
+      order.forEach((cid, i) => { pos[cid] = { x: 20, y: 10 + i * rowH }; });
+      const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+      let edges = "", boxes = "";
+      chain.edges.forEach((e) => {
+        const A = pos[e.from], B = pos[e.to];
+        if (!A || !B) return;
+        edges += `<path d="M${A.x + boxW / 2},${A.y + boxH} L${B.x + boxW / 2},${B.y}" fill="none" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#carr)"/>`;
+      });
+      nodes.forEach((n) => {
+        const { x, y } = pos[n.id];
+        if (!pos[n.id]) return;
+        boxes += `<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="4" fill="var(--sheet)" stroke="${n.fitted ? "var(--model)" : "var(--ink-2)"}" stroke-width="${n.fitted ? 2 : 1.5}"/>`;
+        boxes += `<text x="${x + boxW / 2}" y="${y + boxH / 2 + 4}" text-anchor="middle" font-size="12">${esc(n.name)}</text>`;
+        const label = [n.target, n.params.length ? `$ ${n.params.join(", ")}` : "", n.filters ? `${n.filters} filter${n.filters > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
+        if (label) boxes += `<text x="${x + boxW + 12}" y="${y + boxH / 2 + 4}" font-size="11" style="fill:var(--ink-2)">${esc(label)}</text>`;
+      });
+      chainBox.replaceChildren(h("div", { html:
+        `<svg viewBox="0 0 ${W} ${H}" style="max-height:${H}px" role="img" aria-label="Case dependency chain">
+          <defs><marker id="carr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
+          ${edges}${boxes}</svg>` }),
+        h("p", { class: "legend-inline" },
+          h("span", {}, "Fit order: top to bottom. Arrows: parameters from the upper case are used as fixed values in the lower one.")));
+    } catch (e) { chainBox.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+  }
+
+  function editCase(c) {
+    const isNew = !c;
+    const case_ = c || { name: "", filters: [], uses: [], model: { text: p.model.text, target: p.model.target, params: {}, fixed: {}, initial: {} } };
+    const nameIn = h("input", { value: case_.name, placeholder: "e.g. Night, no solar", style: { minWidth: "14rem" } });
+    const filtersBox = h("div", {});
+    const usesBox = h("div", {});
+    const msg = h("div", {});
+    const allCases = (S.project.cases || []).filter((x) => x.id !== case_.id);
+
+    function drawFilterEdits() {
+      filtersBox.replaceChildren(...case_.filters.map((f, i) => h("div", { class: "row center", style: { gap: ".4rem", marginBottom: ".3rem" } },
+        h("select", { onchange: (e) => { f.column = e.target.value; } }, cols.map((col) => h("option", { value: col, selected: col === f.column }, col))),
+        h("select", { onchange: (e) => { f.op = e.target.value; drawFilterEdits(); } },
+          Object.entries(FILTER_OP_LABELS).map(([v, l]) => h("option", { value: v, selected: v === f.op }, l))),
+        OUTLIER_OPS.includes(f.op)
+          ? h("input", { type: "number", step: "any", value: f.threshold ?? 3, style: { width: "5rem" }, oninput: (e) => { f.threshold = +e.target.value; } })
+          : f.op === "between"
+            ? h("span", { class: "row center", style: { gap: ".3rem" } },
+              h("input", { type: "number", step: "any", value: (f.value || [0, 1])[0], style: { width: "6rem" }, oninput: (e) => { f.value = [+e.target.value, (f.value || [0, 1])[1]]; } }),
+              h("input", { type: "number", step: "any", value: (f.value || [0, 1])[1], style: { width: "6rem" }, oninput: (e) => { f.value = [(f.value || [0, 1])[0], +e.target.value]; } }))
+            : h("input", { type: "number", step: "any", value: f.value ?? 0, style: { width: "7rem" }, oninput: (e) => { f.value = +e.target.value; } }),
+        h("button", { class: "danger small", onclick: () => { case_.filters.splice(i, 1); drawFilterEdits(); } }, "✕"))));
+    }
+
+    function drawUsesEdits() {
+      usesBox.replaceChildren(...allCases.map((other) => h("label", { class: "row center", style: { gap: ".4rem" } },
+        h("input", { type: "checkbox", checked: (case_.uses || []).includes(other.id),
+          onchange: (e) => {
+            case_.uses = case_.uses || [];
+            if (e.target.checked) case_.uses.push(other.id);
+            else case_.uses = case_.uses.filter((u) => u !== other.id);
+          } }),
+        `Use fitted parameters from "${other.name}"${other.fit ? "" : " (not fitted yet)"}`)));
+    }
+
+    drawFilterEdits();
+    drawUsesEdits();
+
+    const dlg = h("div", { class: "popover", role: "dialog", "aria-label": "Edit case", style: { position: "fixed", top: "10%", left: "50%", transform: "translateX(-50%)", maxWidth: "34rem", width: "90%", maxHeight: "80vh", overflow: "auto" } },
+      h("h3", {}, isNew ? "New case" : `Edit ${case_.name}`),
+      h("p", { class: "muted", style: { fontSize: ".85rem" } }, "A case filters the merged data and has its own copy of the model. Fit simple cases first; later cases can inherit their fitted parameters."),
+      h("label", { class: "field" }, h("span", {}, "Name"), nameIn),
+      h("h4", {}, "Filters (rows must match all)"),
+      filtersBox,
+      h("button", { class: "ghost small", onclick: () => { case_.filters.push({ column: cols[0], op: "==", value: 0 }); drawFilterEdits(); } }, "+ Condition"),
+      allCases.length ? [h("h4", { style: { marginTop: ".8rem" } }, "Inherit parameters from"), usesBox] : null,
+      msg,
+      h("div", { class: "row", style: { marginTop: "1rem" } },
+        h("button", { onclick: async () => {
+          try {
+            const body = { name: nameIn.value.trim() || "Case", filters: case_.filters, uses: case_.uses || [] };
+            if (isNew) await api("POST", `/api/projects/${p.id}/cases`, body);
+            else await api("PATCH", `/api/projects/${p.id}/cases/${case_.id}`, body);
+            dlg.remove(); refresh();
+          } catch (e) { msg.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+        } }, isNew ? "Create case" : "Save"),
+        h("button", { class: "ghost", onclick: () => dlg.remove() }, "Cancel")));
+    document.body.append(dlg);
+  }
+
+  panel.append(
+    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, "Cases"), h("span", { class: "spacer" }),
+      h("button", { class: "ghost small", onclick: () => editCase(null) }, "+ New case")),
+    h("p", { class: "muted" }, "Split your data into cases with their own filters and models. For example: fit the heat loss at night (solar = 0), then fit the solar gain during the day while reusing the night parameters. Fit order runs top to bottom in the chain below."),
+    listBox, chainBox);
+  drawList();
+  drawChain();
+  return panel;
+}
+
 // ---- data generator: build profiles (ProfileGenerator steps and more), optionally run the model on them
 const GEN_KINDS = {
   steps: ["Steps (value until row)", []],
@@ -831,7 +1064,7 @@ const msToStr = (ms) => new Date(ms).toISOString().slice(0, 19).replace("T", " "
 async function refreshData(merge = true) {
   if (merge) await autoMerge();
   if (!S.sections) return route();
-  for (const [key, make] of Object.entries({ board: mappingBoard, align: alignPanel, merge: mergePanel })) {
+  for (const [key, make] of Object.entries({ board: mappingBoard, align: alignPanel, merge: mergePanel, filters: filterPanel, cases: casesPanel })) {
     const fresh = make();
     S.sections[key].replaceWith(fresh);
     S.sections[key] = fresh;

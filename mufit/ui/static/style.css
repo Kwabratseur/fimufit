@@ -339,3 +339,7 @@ main, .file-card, .panel, .file-card .inner { min-width: 0; }
 .gen-col { border: 1.5px solid var(--rule-2); border-radius: var(--r-md); padding: .65rem .8rem; background: var(--paper); }
 .gen-steps { margin-top: .6rem; max-width: 34rem; }
 .gen-steps input { width: 7rem; }
+
+/* ---------- filters & cases ---------- */
+.filter-row { flex-wrap: wrap; }
+.filter-rows:empty { display: none; }

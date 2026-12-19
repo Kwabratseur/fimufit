@@ -369,7 +369,7 @@ class MultiFitter(object):
 
     # ------------------------------------------------------------------ fast path
     def run(self, params=None, start=0, stop=None, err=None, reset_every=None, initial=None,
-            outputs=None):
+            outputs=None, row_mask=None):
         """! Fast simulation over the loaded data, without changing internal state.
 
         At step i the inputs come from data row i and the states from the previous step;
@@ -382,6 +382,10 @@ class MultiFitter(object):
                             data every k steps (k=1 is one-step-ahead prediction)
         @param initial  dict of initial predictor values overriding the data/defaults
         @param outputs  list of predictor names to return (default all)
+        @param row_mask  optional boolean array (length = stop-start); rows where it is False
+                         get NaN residuals so they do not count toward the fit score, but the
+                         simulation still runs through them (preserves time continuity for
+                         state-space models when filtering data for a case)
 
         @return dict with "index" (row numbers), one array per output, and when err is given
                 "measured", "residual" (measured - predicted) and "ok" (False on numeric failure)
@@ -436,6 +440,10 @@ class MultiFitter(object):
             pred = out[err] if err in out else np.full(stop - start, np.nan)
             res = meas - pred
             res[0] = np.nan  # the first value is the initial condition, not a prediction
+            if row_mask is not None:
+                mask = np.asarray(row_mask, dtype=bool)
+                if len(mask) == len(res):
+                    res[~mask] = np.nan  # filtered-out rows do not count toward the score
             if not ok:
                 res[~np.isfinite(res)] = 1e9
             result["measured"] = meas
@@ -466,15 +474,16 @@ class MultiFitter(object):
             for k in outputs:
                 out[k][step + 1] = state[k]
 
-    def objective(self, values, err, metric="sae", start=0, stop=None, reset_every=None):
+    def objective(self, values, err, metric="sae", start=0, stop=None, reset_every=None, row_mask=None):
         """! Score for an array of parameter values ordered like solveList."""
         params = dict(zip(self.solveList, values))
-        r = self.run(params, start=start, stop=stop, err=err, reset_every=reset_every, outputs=[err])
+        r = self.run(params, start=start, stop=stop, err=err, reset_every=reset_every, outputs=[err],
+                     row_mask=row_mask)
         s = score(r["residual"], metric)
         return s if math.isfinite(s) else 1e30
 
     def fit(self, err, method="differential_evolution", bounds=None, metric="rmse", start=0, stop=None,
-            reset_every=None, maxiter=200, progress=None, seed=None):
+            reset_every=None, maxiter=200, progress=None, seed=None, row_mask=None):
         """! Fit the parameters in solveList and load the best ones into constants.
 
         @param err  predictor/data column to fit on
@@ -483,6 +492,8 @@ class MultiFitter(object):
         @param metric  "sae", "mae", "rmse" or "sse"
         @param start, stop  training row range
         @param progress  optional callable(evals, best_score, best_params) -> return True to cancel
+        @param row_mask  optional boolean array; rows where it is False do not count toward the
+                         score (simulation still runs through them, preserving time continuity)
 
         @return dict with best params, score, number of evaluations and the convergence history
         """
@@ -505,7 +516,7 @@ class MultiFitter(object):
         t0 = time.time()
 
         def f(x):
-            s = self.objective(x, err, metric, start, stop, reset_every)
+            s = self.objective(x, err, metric, start, stop, reset_every, row_mask=row_mask)
             if s < best["score"]:
                 best["score"], best["x"] = s, np.array(x, dtype=float)
             history.append(best["score"])
@@ -524,9 +535,13 @@ class MultiFitter(object):
                 def resid(x):
                     f(x)
                     out = self.run(dict(zip(names, x)), start=start, stop=stop, err=err,
-                                   reset_every=reset_every, outputs=[err])
+                                   reset_every=reset_every, outputs=[err], row_mask=row_mask)
                     r = out["residual"].copy()
                     r[np.isnan(out["measured"])] = 0.0  # gaps in the data: no penalty
+                    if row_mask is not None:
+                        mask = np.asarray(row_mask, dtype=bool)
+                        if len(mask) == len(r):
+                            r[~mask] = 0.0  # filtered-out rows: no penalty (not 1e9!)
                     r[0] = 0.0
                     return np.nan_to_num(r, nan=1e9, posinf=1e9, neginf=-1e9)
                 lsq_b = (np.array([b[0] for b in bnds]), np.array([b[1] for b in bnds])) if bnds else (-np.inf, np.inf)
@@ -565,7 +580,8 @@ class MultiFitter(object):
                 if abs(best_params[n] - lo) < 1e-3 * span or abs(best_params[n] - hi) < 1e-3 * span:
                     at_bound.append(n)
         try:
-            unc = self.uncertainty(err, best_params, start=start, stop=stop, reset_every=reset_every)
+            unc = self.uncertainty(err, best_params, start=start, stop=stop, reset_every=reset_every,
+                                   row_mask=row_mask)
         except (np.linalg.LinAlgError, ValueError, ZeroDivisionError):
             unc = None
         return {"params": best_params, "score": best["score"], "metric": metric, "evals": len(history),
@@ -573,7 +589,7 @@ class MultiFitter(object):
                 "history": history, "seconds": time.time() - t0, "cancelled": cancelled,
                 "at_bound": at_bound, "method": method}
 
-    def uncertainty(self, err, params, start=0, stop=None, reset_every=None):
+    def uncertainty(self, err, params, start=0, stop=None, reset_every=None, row_mask=None):
         """! Standard errors, 95% intervals, correlations and AIC/BIC at the given parameters.
 
         Uses the finite-difference Jacobian of the residuals (Gauss-Newton approximation of the
@@ -585,7 +601,7 @@ class MultiFitter(object):
 
         def resid(v):
             r = self.run(dict(zip(names, v)), start=start, stop=stop, err=err, reset_every=reset_every,
-                         outputs=[err])["residual"]
+                         outputs=[err], row_mask=row_mask)["residual"]
             return r
 
         r0 = resid(x)

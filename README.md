@@ -41,6 +41,12 @@ for a password; any user name works). The Docker setup does this already.
    `ProfileGenerator`, day/night cycles, sun, on/off schedules, ramps, random walks, noise) and can let the
    model calculate a "measured" column from parameters you choose, which gives test data with known answers.
    Generated files can be reopened and edited.
+   **Filter rows** keeps only the data you want to model: night time (`Psol = 0`), a temperature range,
+   heater-on periods, … Conditions combine with AND; empty (NaN) cells are kept. **Outlier removal**
+   (z-score, IQR or robust MAD) drops sensor spikes that would distort the fit. **Cases** take this further:
+   each case is a named filter set with its own copy of the model. Fit the simple cases first (e.g. heat
+   loss at night), then let later cases inherit those fitted parameters as fixed values (e.g. solar gain
+   during the day). The chain view shows the fit order top to bottom with each case's results beside it.
 2. **Model** — one equation per line, with a live dependency diagram and checks against your data.
 3. **Test** — run with starting guesses, drag sliders to see what each parameter does, choose how much
    data is kept aside for testing.
@@ -89,6 +95,32 @@ The original API (`Simulate`, `Evolver`, `BulkEvolver`, `BulkError`, `scipyOptim
 CSV cleaning is available on its own too: `mufit.dataprep.inspect`, `to_series` and `merge`.
 Data generation: `mufit.profiles.generate(spec)`; `profiles.from_profile(Profile)` turns an old
 `ProfileGenerator` dict into a spec with timestamps.
+
+Row filters and outlier removal work on any DataFrame:
+
+```python
+from mufit import dataprep as dp
+
+# Keep only night rows (no solar) and drop temperature sensor spikes
+filters = [
+    {"column": "Psol", "op": "==", "value": 0},
+    {"column": "Tenv", "op": "outlier_iqr", "threshold": 1.5},
+]
+night, info = dp.apply_filters(df, filters)
+print(f"kept {info['kept']}, removed {info['removed']}")
+
+# Available operators: < <= > >= == != between outlier_z outlier_iqr outlier_mad
+mask = dp.outlier_mask(df["Tenv"], method="outlier_mad", threshold=3.0)
+```
+
+## Changes in 0.5.0
+
+* **Row filters** (Data step): keep rows matching conditions (`column < value`, `==`, `between`, …)
+  or remove outliers (z-score, IQR, robust MAD). Project-wide filters plus per-case filters.
+  `dataprep.apply_filters`, `dataprep.outlier_mask`.
+* **Cases**: named subsets of the merged data, each with its own filters and model copy. Cases can
+  inherit fitted parameters from other cases they list in `uses`, forming a fit chain (fit the night
+  baseline first, then the solar gain). Chain overview endpoint: `GET /api/projects/{id}/cases/chain`.
 
 ## Changes in 0.4.0
 
