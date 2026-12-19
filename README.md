@@ -20,9 +20,11 @@ Pick whichever suits you:
 
 The browser opens by itself. Projects are saved in `~/fimufit` (change with `--data` or `FIMUFIT_HOME`).
 New here? Click **Try it with example data** on the start page. For a ready-made tour of cases and
-parameter dependencies, click **Try multi-case example**: it creates a night baseline and a dependent
-day-solar case, then opens **Model** with both editors and the flowchart. Fit the cases in order, and use
-the start page's **New here? Follow a guided path** checklist plus the expandable tips on each page.
+parameter dependencies, click **Try multi-case example**: it generates a synthetic sun/blind experiment,
+then opens **Model** with three connected cases. Fit **U** on the night closed-blind case first, then fit
+**G** on the daytime open- and closed-blind cases. In the synthetic data, `Blind = 0` means open and
+`Blind = 1` means closed; the known responses are `U = 0.8` and `G = 0.65`. The start page's
+**New here? Follow a guided path** checklist plus the expandable tips on each page explain the workflow.
 
 To share on your network: `fimufit-ui --host 0.0.0.0` with `FIMUFIT_PASSWORD` set (the browser then asks
 for a password; any user name works). The Docker setup does this already.
@@ -49,16 +51,18 @@ for a password; any user name works). The Docker setup does this already.
    (z-score, IQR or robust MAD) drops sensor spikes that would distort the fit. **Cases** take this further:
    each case is a named filter set with its own copy of the model. Fit the simple cases first (e.g. heat
    loss at night), then let later cases inherit those fitted parameters as fixed values (e.g. solar gain
-   during the day). The chain view shows the fit order top to bottom with each case's results beside it.
-2. **Model** — each case has its own annotated equation editor, stacked vertically with a live dependency diagram. The integrated flowchart shows fit order and actual inheritance/`&C` edges above the equation diagrams. Use `&C2_name` to reference a parameter or constant from case 2 (case number, underscore, then the variable/constant name).
+   during the day). Case filters mask the fitting score while simulation continues through the full
+   time grid, preserving state continuity across excluded periods; charts still show only matching rows.
+2. **Model** — each case has its own annotated equation editor, stacked vertically with a live dependency diagram. One integrated SVG shows the fit-order layers and draws arrows directly between the case models, with inheritance/`&C` labels on the arrows. Use `&C2_name` to reference a parameter or constant from case 2 (case number, underscore, then the variable/constant name).
 3. **Test** — run each case with its own starting guesses, graphs, and results; drag sliders to see what each parameter does, choose how much
    data is kept aside for testing.
 4. **Fit** — one vertical fit interface per case, with linked parameters highlighted; use global search (differential evolution), least squares, Nelder–Mead, Powell, L-BFGS-B, the
    original mufit Evolver or a grid search, with live progress, a stop button, a warning when a parameter
-   ends at the edge of its range, and a sensitivity curve per parameter. Filtered cases default to one-step-ahead
-   fitting to avoid integrating across filter gaps; free simulation remains available. **Run all cases** supports
+   ends at the edge of its range, and a sensitivity curve per parameter. Filtered cases simulate through
+   the full time grid with their filters masking the score; one-step-ahead fitting remains available for
+   forecast-style workflows. **Run all cases** supports
    chronological (one active case) and parallel dependency-aware execution, with the same fit-mode choice;
-   dependents wait for fresh dependencies.
+   dependents wait for fresh dependencies. Sensitivity sweeps use the same case mask as fitting.
 5. **Results** — all cases, parameters, intermediate simulations, and input data in one interactive chart; click legend entries to toggle traces.
 6. **Predict** — choose a case and, for every model input, use the trained/test/whole dataset or generate a profile directly on the page. Period-limited inputs are strict: only the overlap of the requested output period and all input coverage is simulated, disjoint periods give an error, and generated profiles are not extrapolated. Free-running simulation or *n*-steps-ahead forecasts are available, with error figures. Export includes a case-aware Python script that reruns the complete chain and writes per-case CSV results.
 
@@ -118,6 +122,14 @@ print(f"kept {info['kept']}, removed {info['removed']}")
 # Available operators: < <= > >= == != between outlier_z outlier_iqr outlier_mad
 mask = dp.outlier_mask(df["Tenv"], method="outlier_mad", threshold=3.0)
 ```
+
+## Unreleased
+
+* The multi-case example now generates a synthetic sun/blind experiment with alternating open/closed
+  daytime responses. Its three cases fit glass `U` at night, then solar `G` for open and closed blinds,
+  with `&C1_U`/`&C1_C` dependencies shown directly between models in one integrated SVG.
+* Case simulation and fitting preserve the full time grid and mask excluded rows from the score;
+  sensitivity sweeps use the same mask. Strict Predict input-source selection is unchanged.
 
 ## Changes in 0.5.0
 
