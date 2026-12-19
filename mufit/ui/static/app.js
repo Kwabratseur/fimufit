@@ -198,12 +198,35 @@ function nextBar(hint, label, step, enabled = true) {
     h("button", { disabled: !enabled, onclick: () => go(step) }, label));
 }
 
+function helpDetails(summary, ...content) {
+  return h("details", { class: "onboarding-details" }, h("summary", {}, summary), ...content);
+}
+
 function caseLinkedParams(case_) {
   return new Set(case_ && S.caseChain
     ? (S.caseChain.nodes.find((n) => n.id === case_.id)?.linked_params || []) : []);
 }
 
 // ------------------------------------------------------------------ home
+function onboardingGuide() {
+  const steps = [
+    ["Data", "Add or inspect files, map columns, and merge them onto one time grid."],
+    ["Model", "Write equations or choose a template; add cases when you need separate models."],
+    ["Test", "Check starting guesses, graphs, and intermediate outputs."],
+    ["Fit", "Fit each case, or run the dependency-aware batch."],
+    ["Results", "Compare every case and intermediate simulation in one chart."],
+    ["Predict", "Try generated inputs and strict trained/test/whole dataset selections."],
+  ];
+  return h("section", { class: "panel onboarding-guide" },
+    h("div", { class: "row center" },
+      h("div", {}, h("h2", { style: { marginBottom: ".25rem" } }, "New here? Follow a guided path"),
+        h("p", { class: "muted", style: { marginBottom: 0 } }, "Start with an example, then use the left-hand rail. No prior knowledge of cases or model syntax is required.")),
+      h("span", { class: "tag ok" }, "5-minute tour")),
+    h("details", { class: "onboarding-details" },
+      h("summary", {}, "Show the six steps"),
+      h("ol", { class: "onboarding-steps" }, steps.map(([name, text]) => h("li", {}, h("strong", {}, name), h("span", {}, text))))));
+}
+
 async function renderHome() {
   chrome(false);
   document.title = "fimufit";
@@ -226,6 +249,12 @@ async function renderHome() {
             const p = await api("POST", "/api/projects", { name: "Example: heated room", example: true });
             location.hash = `#/p/${p.id}/data`;
           } }, "Try it with example data"),
+          h("button", { class: "ghost", onclick: async () => {
+            try {
+              const p = await api("POST", "/api/projects", { name: "Multi-case example", example: true, multi_case: true });
+              location.hash = `#/p/${p.id}/model`;
+            } catch (e) { toast(e.message, true); }
+          } }, "Try multi-case example"),
         ),
       ),
       h("figure", { class: "hero-plot", style: { margin: 0 } }, heroSvg(),
@@ -233,6 +262,7 @@ async function renderHome() {
           h("span", {}, h("i", { class: "swatch measured" }), "measured"),
           h("span", {}, h("i", { class: "swatch model" }), "fitted model"))),
     ),
+    onboardingGuide(),
     h("section", { class: "panel" },
       h("h2", {}, "Start a new project"),
       h("form", { class: "row", onsubmit: async (e) => {
@@ -309,6 +339,13 @@ function renderData(main) {
   main.append(
     stepHead("Data", "Add your CSV files, give each measured column the name your model will use, and merge everything onto one time grid.",
       h("button", { class: "ghost", onclick: () => openGenerator() }, "Generate data")),
+    helpDetails("New to Data? Follow this order",
+      h("ol", { class: "onboarding-steps" },
+        h("li", {}, h("strong", {}, "Add files"), h("span", {}, "Use your CSVs or the example data.")),
+        h("li", {}, h("strong", {}, "Check columns and time"), h("span", {}, "Rename/map columns and inspect the alignment chart.")),
+        h("li", {}, h("strong", {}, "Merge"), h("span", {}, "Confirm the regular time grid and gap filling.")),
+        h("li", {}, h("strong", {}, "Optional cleaning"), h("span", {}, "Raw outliers, project filters, and cases are advanced options—not required for a first run.")),
+        h("li", {}, h("strong", {}, "Continue"), h("span", {}, "Use Continue to Model when the merged data looks right.")))),
     drop, genBox, outliers,
     h("div", { style: { height: "1.25rem" } }),
   );
@@ -1552,6 +1589,7 @@ function modelEditor(ref, opts = {}) {
       opts.case?.fit ? h("span", { class: "tag ok" }, "fitted") : null,
       h("span", { class: "spacer" }), tmplSel),
     h("p", { class: "muted" }, opts.description || "Write one equation per line. They run top to bottom, once per time step."),
+    h("p", { class: "muted model-syntax-tip" }, "Quick syntax: $name = fit, *name = fixed constant, &C2_name = reuse a value from case 2. Choose a template if you want a starting point."),
     h("div", { class: "grid2", style: { gridTemplateColumns: "minmax(0, 1.7fr) minmax(260px, 1fr)" } },
       h("div", {}, h("div", { class: "editor-wrap" }, gutter, ta), status),
       h("aside", { class: "panel cheats" },
@@ -1993,6 +2031,8 @@ function fitInterface(main, case_ = null, opts = {}) {
         h("label", { class: "field" }, h("span", {}, "Effort"), effort),
         h("label", { class: "field" }, h("span", {}, "What counts as a good fit"), metric),
         h("label", { class: "field" }, h("span", {}, "Fit for"), mode), horizonRow)),
+    helpDetails("Free simulation vs short-term prediction?",
+      h("p", { class: "muted" }, "Free simulation integrates continuously through the loaded rows. Short-term prediction resets to measured states and is recommended for filtered cases, where rows may be far apart.")),
     h("section", { class: "panel" }, h("h2", {}, "Search range"), h("div", { class: "table-scroll" }, boundsTable),
       h("div", { class: "row", style: { marginTop: "1rem" } }, startBtn)),
     runBox, resultBox);
@@ -2448,7 +2488,7 @@ async function renderPredict(main) {
     !fitted ? h("div", { class: "note warn" }, h("p", {}, "No fit yet for this model. ", h("a", { href: `#/p/${p.id}/fit` }, "Go to Fit"))) : null,
     h("section", { class: "panel" },
       h("h2", {}, "Prediction inputs"),
-      h("p", { class: "muted" }, "For every model input, choose the trained, test, or whole dataset, or generate a profile directly here. Generated profiles replace only that input; the other inputs stay unchanged. Period-limited inputs use only their actual overlap—disjoint periods show an error instead of filling values from another period."),
+      h("p", { class: "muted" }, "For every model input, choose the trained, test, or whole dataset, or generate a profile directly here. Generated profiles replace only that input; the other inputs stay unchanged. Trained/test use the same fit split as Test/Fit. Period-limited inputs use only their actual overlap—disjoint periods show an error instead of filling values from another period."),
       inputs.length ? inputRows : h("p", { class: "muted" }, "This model has no data inputs.")),
     h("section", { class: "panel" },
       h("div", { class: "row" }, h("label", { class: "field" }, h("span", {}, "Type"), modeSeg), h("label", { class: "field" }, h("span", {}, "Period"), partSeg), horizonField,
