@@ -125,7 +125,7 @@ print(f"kept {info['kept']}, removed {info['removed']}")
 mask = dp.outlier_mask(df["Tenv"], method="outlier_mad", threshold=3.0)
 ```
 
-## Unreleased
+## Changes in 0.6.0
 
 * The multi-case example now generates a synthetic sun/blind experiment with alternating open/closed
   daytime responses. Its three cases fit glass `U` at night, then solar `G` for open and closed blinds,
