@@ -630,9 +630,12 @@ class MultiFitter(object):
                 "corr": np.nan_to_num(corr).tolist(),
                 "aic": ll + 2 * k, "bic": ll + k * math.log(n)}
 
-    def sweep(self, name, lo, hi, err, n=41, metric="rmse", start=0, stop=None, reset_every=None):
+    def sweep(self, name, lo, hi, err, n=41, metric="rmse", start=0, stop=None, reset_every=None,
+              row_mask=None):
         """! Score as a function of one parameter, others fixed at their current value.
-        Shows how well determined a fitted parameter is (sharp valley = well determined)."""
+        Shows how well determined a fitted parameter is (sharp valley = well determined).
+        ``row_mask`` optionally restricts the score without removing simulation rows.
+        """
         names = list(self.solveList)
         base = [float(self.constants[k]) for k in names]
         k = names.index(name)
@@ -641,7 +644,7 @@ class MultiFitter(object):
         for v in xs:
             x = list(base)
             x[k] = v
-            ys.append(self.objective(x, err, metric, start, stop, reset_every))
+            ys.append(self.objective(x, err, metric, start, stop, reset_every, row_mask=row_mask))
         return xs.tolist(), ys
 
     # ------------------------------------------------------------------ original API

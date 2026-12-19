@@ -129,29 +129,114 @@ def new_case(p, name, filters=None):
             "fit": None, "uses": []}
 
 
-def add_multi_case_example(p):
-    """Add a ready-to-explore night → day case chain to an example project."""
-    night = new_case(p, "1 · Night baseline", [{"column": "Psol", "op": "==", "value": 0}])
-    night["model"]["target"] = "Tobj"
-    night["model"]["params"] = {
-        "U": {"value": 0.1, "lo": 0.005, "hi": 1.0, "fit": True},
-        "C": {"value": 1000, "lo": 100, "hi": 20000, "fit": True},
-        "gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": False},
+BLIND_TRUTH_MODEL = """Qtr = (Tenv - Tobj) * 0.001 / *U
+Qsol = Psol * 0.001 * *G * (1 - *blind_loss * Blind)
+Qel = Pe
+dTobj = (Qtr + Qsol + Qel) * dt / *C
+Tobj = Tobj + dTobj"""
+
+BLIND_NIGHT_MODEL = """# Synthetic lab: Blind 0 = open, 1 = closed. Fit glass U at night.
+Qtr = (Tenv - Tobj) * 0.001 / $U
+Qsol = Psol * 0.001 * *G * (1 - *blind_loss * Blind)
+Qel = Pe
+dTobj = (Qtr + Qsol + Qel) * dt / *C
+Tobj = Tobj + dTobj"""
+
+BLIND_DAY_MODEL = """# Reuse U and C from C1; fit solar G for this blind filter.
+Qtr = (Tenv - Tobj) * 0.001 / &C1_U
+Qsol = Psol * 0.001 * $G * (1 - *blind_loss * Blind)
+Qel = Pe
+dTobj = (Qtr + Qsol + Qel) * dt / &C1_C
+Tobj = Tobj + dTobj"""
+
+
+def _blind_example_spec():
+    """Synthetic sun/blind experiment with known U and G responses.
+
+    Blind=0 means open and Blind=1 means closed. The open period alternates
+    between morning and afternoon, so daytime filters select genuinely
+    different responses rather than two copies of the same rows.
+    """
+    interval, rows_per_day, days = 1800, 48, 10
+    steps = []
+    for day in range(days):
+        row = day * rows_per_day
+        morning_open = 0 if day % 2 == 0 else 1
+        steps.extend([
+            [1, row + 16],                 # night: closed
+            [morning_open, row + 24],      # 08:00–12:00
+            [1 - morning_open, row + 34],  # 12:00–17:00
+            [1, row + 48],                 # evening and night: closed
+        ])
+    return {
+        "start": "2025-01-06 00:00", "interval": interval,
+        "length": rows_per_day * days, "seed": 42,
+        "columns": [
+            {"name": "Tenv", "kind": "daily", "mean": 5, "amplitude": 5,
+             "peak_hour": 15, "noise": 0.1},
+            {"name": "Psol", "kind": "sun", "peak": 700,
+             "sunrise": 7, "sunset": 17, "noise": 0},
+            {"name": "Pe", "kind": "schedule", "on": 0.12, "off": 0,
+             "from_hour": 7, "to_hour": 22, "noise": 0},
+            {"name": "Blind", "kind": "steps", "steps": steps},
+        ],
+        "simulate": {
+            "target": "Tobj", "initial": 18, "noise": 0.02,
+            "model": BLIND_TRUTH_MODEL,
+            "params": {"U": 0.8, "C": 12000, "G": 0.65, "blind_loss": 0.75},
+        },
     }
-    day = new_case(p, "2 · Day solar gain", [{"column": "Psol", "op": ">", "value": 50}])
-    day["model"].update({
-        "text": "Qtr = (Tenv - Tobj) * 0.001 / &C1_U\n"
-                "Qsol = Psol * 0.001 * $gsol\n"
-                "Qel = Pe\n"
-                "dTobj = (Qtr + Qsol + Qel) * dt / &C1_C\n"
-                "Tobj = Tobj + dTobj",
-        "target": "Tobj",
-        "params": {"gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": True}},
-        "fixed": {}, "initial": {},
-    })
-    day["uses"] = [night["id"]]
-    p.setdefault("cases", []).extend([night, day])
+
+
+def add_multi_case_example(p):
+    """Create a synthetic sun/blind experiment with three connected cases."""
+    spec = _blind_example_spec()
+    frame = pg.generate(spec)
+    f = add_file(p, "synthetic_sun_blinds.csv", pg.to_csv_bytes(frame))
+    f["generator"] = spec
+    for col in frame.columns:
+        m = f["mapping"].setdefault(col, {"scale": 1.0, "offset": 0.0})
+        m.update({"target": col, "scale": 1.0, "offset": 0.0})
+    p["targets"], p["order"] = {}, []
+    sync_targets(p)
+    p["order"] = ["Tobj", "Tenv", "Psol", "Pe", "Blind"]
+    p["merge"]["interval"] = spec["interval"]
+    p["model"] = {
+        "text": BLIND_NIGHT_MODEL, "target": "Tobj",
+        "params": {"U": {"value": 0.5, "lo": 0.2, "hi": 1.5, "fit": True}},
+        "fixed": {"C": 12000, "G": 0.65, "blind_loss": 0.75}, "initial": {},
+    }
+    save(p)
+
+    night = new_case(p, "Night · blinds closed", [
+        {"column": "Psol", "op": "==", "value": 0},
+        {"column": "Blind", "op": "==", "value": 1},
+    ])
+    night["model"]["params"] = {
+        "U": {"value": 0.5, "lo": 0.2, "hi": 1.5, "fit": True},
+    }
+    night["model"]["fixed"] = {"C": 12000, "G": 0.65, "blind_loss": 0.75}
+
+    def day_case(name, blind):
+        case = new_case(p, name, [
+            {"column": "Psol", "op": ">", "value": 50},
+            {"column": "Blind", "op": "==", "value": blind},
+        ])
+        case["model"].update({
+            "text": BLIND_DAY_MODEL, "target": "Tobj",
+            "params": {"G": {"value": 0.4, "lo": 0.05, "hi": 1.2, "fit": True}},
+            "fixed": {"blind_loss": 0.75}, "initial": {},
+        })
+        case["uses"] = [night["id"]]
+        return case
+
+    p.setdefault("cases", []).extend([
+        night,
+        day_case("Day · blinds open", 0),
+        day_case("Day · blinds closed", 1),
+    ])
     validate_case_graph(p)
+    save(p)
     return p
 
 
@@ -182,26 +267,32 @@ def filtered_merged_df(pid, filters):
 
 def case_fitter(p, case, extra_constants=None, df_override=None, filters_applied=False,
                 filter_info=None, original_rows=None):
-    """MultiFitter for one case using only the rows that match its filters.
+    """Build a case fitter while preserving its time-grid continuity.
 
-    Each case therefore has an independent dataset for simulation and fitting.
-    Fitted parameters from cases in ``uses`` are loaded as fixed constants.
-    ``filters_applied`` is used by Predict, which filters first so its train/test
-    split is based on the case's own rows and then applies a strict source mask.
+    Case charts show only matching rows, but simulation and fitting use the full
+    project-filtered timeline. The case filter is a score/output mask, so a gap
+    between selected periods does not create an artificial state jump. Predict's
+    ``filters_applied`` path remains strict per-input source selection.
     """
     df = df_override if df_override is not None else merged_df(p["id"])
     filters = case.get("filters", [])
+    case_mask = None
     if filters_applied:
         filtered = df
+        simulation_df = filtered
         filter_info = dict(filter_info or {"kept": len(df), "removed": 0, "per_filter": []})
         original_rows = len(df) if original_rows is None else original_rows
     else:
-        original_rows = len(df)
+        original_rows = len(df) if original_rows is None else original_rows
         projected, project_info = project_filtered_df(p, df)
         filtered, case_info = dp.apply_filters(projected, filters)
         filter_info = {"kept": len(filtered), "removed": original_rows - len(filtered),
                        "per_filter": project_info["per_filter"] + case_info["per_filter"],
                        "project": project_info, "case": case_info}
+        if len(filtered) < 3:
+            raise HTTPException(400, "Too little data where all model inputs are available.")
+        simulation_df = projected
+        case_mask = projected.index.isin(filtered.index)
     inherited = {}
     for used_id in case.get("uses", []):
         used = case_entry(p, used_id)
@@ -212,7 +303,7 @@ def case_fitter(p, case, extra_constants=None, df_override=None, filters_applied
             inherited.update(used["fit"].get("params") or {})
     if extra_constants:
         inherited.update(extra_constants)
-    mf = build_fitter(p, model_override=case["model"], df_override=filtered)
+    mf = build_fitter(p, model_override=case["model"], df_override=simulation_df)
     if inherited:
         mf.loadConstants(inherited)
     if filters_applied:
@@ -226,13 +317,19 @@ def case_fitter(p, case, extra_constants=None, df_override=None, filters_applied
             max(0, original_rows - project_removed - case_removed - len(df))
             + max(0, len(df) - len(mf.DF))
         )
-    filter_info["kept"] = len(mf.DF)
-    filter_info["removed"] = max(0, original_rows - len(mf.DF))
+        mask = np.ones(len(mf.DF), dtype=bool)
+    else:
+        # build_fitter may trim incomplete leading/trailing input rows. Align
+        # the case mask to the exact index it actually simulates.
+        mask = pd.Series(case_mask, index=projected.index).reindex(
+            mf.time_index, fill_value=False).to_numpy(dtype=bool)
+        if int(mask.sum()) < 3:
+            raise HTTPException(400, "Too little data where all model inputs are available.")
+    filter_info["kept"] = int(mask.sum())
+    filter_info["removed"] = max(0, original_rows - int(mask.sum()))
     mf.case_filter_info = filter_info
     mf.case_inherited = inherited
-    # The case data is already filtered; an all-true mask keeps the existing
-    # simulation/fit APIs compatible without masking out other cases' rows.
-    mf.case_row_mask = np.ones(len(mf.DF), dtype=bool)
+    mf.case_row_mask = mask
     return mf
 
 
@@ -667,6 +764,159 @@ def sim_payload(mf, mode="free", horizon=1, part="all", params=None, extra=None,
     return out
 
 
+def _index_labels(index):
+    if isinstance(index, pd.DatetimeIndex):
+        return index.strftime("%Y-%m-%d %H:%M:%S").tolist()
+    return [str(t) for t in index]
+
+
+def _prediction_scope(p, case, scope):
+    """Return the dataframe and metadata for an explicit prediction scope."""
+    original = merged_df(p["id"])
+    if scope not in ("case", "project", "original"):
+        raise HTTPException(400, "Unknown data scope. Use case, project, or original.")
+    if case is None and scope == "case":
+        scope = "project"
+    if scope == "case":
+        base, info = filtered_merged_df(p["id"], case.get("filters", []))
+    elif scope == "project":
+        base, project_info = project_filtered_df(p, original)
+        _, case_info = dp.apply_filters(base, (case or {}).get("filters", []))
+        info = {"kept": len(base), "removed": len(original) - len(base),
+                "project": project_info, "case": case_info}
+    else:
+        base = original.copy()
+        projected, project_info = project_filtered_df(p, original)
+        _, case_info = dp.apply_filters(projected, (case or {}).get("filters", []))
+        info = {"kept": len(base), "removed": 0, "project": project_info, "case": case_info}
+    info["scope"] = scope
+    return base, info, original
+
+
+def case_prediction(p, case, body, scope="case"):
+    """Run one case on an explicit scope and retain its filter mask for merging."""
+    base, _, original = _prediction_scope(p, case, scope)
+    _, _, info = compile_model(case["model"]["text"])
+    allowed = set(info["inputs"])
+    body = dict(body)
+    body["input_sources"] = {k: v for k, v in (body.get("input_sources") or {}).items()
+                             if k in allowed}
+    simulation_base = base
+    if scope == "case":
+        # Keep the full project-filtered timeline for state continuity. The
+        # case filter becomes a mask for scoring and the visible output rows.
+        simulation_base, _ = project_filtered_df(p, original)
+    df = prediction_frame(p, body, base_df=simulation_base)
+    if scope == "case":
+        mf = case_fitter(p, case, df_override=df, filters_applied=False,
+                         original_rows=len(original))
+        filter_rows = True
+        case_mask = mf.case_row_mask
+    else:
+        mf = case_fitter(p, case, df_override=df, filters_applied=True,
+                         filter_info={"kept": len(df), "removed": 0, "per_filter": []},
+                         original_rows=len(df))
+        filter_rows = False
+        case_filtered, _ = dp.apply_filters(base, case.get("filters", []))
+        case_mask = pd.Series(base.index.isin(case_filtered.index), index=base.index).reindex(
+            mf.time_index, fill_value=False).to_numpy(dtype=bool)
+    strict = bool(df.attrs.get("strict_inputs"))
+    out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1),
+                      "all" if strict else body.get("part", "all"),
+                      extra=[c for c in body.get("extra", []) if c in mf.DF.columns],
+                      row_mask=mf.case_row_mask, filter_rows=filter_rows,
+                      include_split=not strict)
+    start, stop = out["start"], out["stop"]
+    mask_out = case_mask[start:stop]
+    if filter_rows:
+        mask_out = mask_out[np.asarray(mf.case_row_mask[start:stop], dtype=bool)]
+    out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
+    out["parameters"] = {k: mf.constants[k] for k in mf.constants}
+    out["filter_info"] = mf.case_filter_info
+    out["filter_info"]["scope"] = scope
+    out["inherited"] = mf.case_inherited
+    out["case_refs"] = getattr(mf, "case_refs", [])
+    out["case"] = {"id": case["id"], "name": case["name"], "number": case_number(p, case["id"])}
+    out["data_scope"] = scope
+    out["case_mask"] = mask_out.tolist()
+    return mf, out
+
+
+def multi_case_prediction(p, body):
+    """Run every case and merge matching rows into one prediction result."""
+    cases = p.get("cases") or []
+    if len(cases) < 2:
+        raise HTTPException(400, "Combined prediction needs at least two cases.")
+    scope = body.get("data_scope", "case")
+    if scope not in ("case", "project", "original"):
+        raise HTTPException(400, "Unknown data scope. Use case, project, or original.")
+    results = []
+    for case in cases:
+        mf, out = case_prediction(p, case, body, scope)
+        results.append((case, mf, out))
+    targets = {out["target"] for _, _, out in results}
+    if len(targets) != 1:
+        raise HTTPException(400, "Combined prediction requires the same target in every case.")
+    target = targets.pop()
+
+    # Show the whole selected scope, including rows not covered by any case.
+    original = merged_df(p["id"])
+    if scope == "project":
+        coverage_df, _ = project_filtered_df(p, original)
+    else:
+        coverage_df = original
+    x = _index_labels(coverage_df.index)
+    for _, _, out in results:
+        x.extend(v for v in out["chart"]["x"] if v not in x)
+    x = sorted(set(x))
+    positions = {v: i for i, v in enumerate(x)}
+    combined, coverage_count = [None] * len(x), [0] * len(x)
+    case_series, simulations = {}, []
+    for number, (case, mf, out) in enumerate(results, start=1):
+        label = f"C{number} · {case['name']}"
+        values = out["chart"]["series"].get(target) or []
+        mask = out.get("case_mask") or [True] * len(out["chart"]["x"])
+        series = [None] * len(x)
+        for j, (xv, value) in enumerate(zip(out["chart"]["x"], values)):
+            if j >= len(mask) or not mask[j] or value is None:
+                continue
+            k = positions[xv]
+            series[k] = value
+            coverage_count[k] += 1
+            if combined[k] is None:
+                combined[k] = value
+        case_series[f"{label} · {target}"] = series
+        simulations.append({
+            "id": case["id"], "name": case["name"], "number": number,
+            "chart": out["chart"], "metrics": out["metrics"], "outputs": out["outputs"],
+            "parameters": out.get("parameters", {}), "case_mask": mask,
+            "data_scope": scope,
+        })
+
+    measured_by_time = {}
+    if target in coverage_df.columns:
+        measured_by_time = dict(zip(_index_labels(coverage_df.index), coverage_df[target].tolist()))
+    measured = [measured_by_time.get(v) for v in x]
+    residual = [m - v if m is not None and v is not None else None
+                for m, v in zip(measured, combined)]
+    chart_series = {"__measured": measured, "__residual": residual, target: combined,
+                    **case_series}
+    covered = sum(v > 0 for v in coverage_count)
+    return clean({
+        "chart": {"x": x, "series": chart_series},
+        "metrics": metrics(np.asarray(measured, dtype=float), np.asarray(combined, dtype=float)),
+        "target": target, "outputs": [target, *case_series.keys()],
+        "simulations": simulations,
+        "coverage": {"rows": len(x), "covered": int(covered),
+                     "uncovered": int(len(x) - covered),
+                     "overlap": int(sum(v > 1 for v in coverage_count))},
+        "strict_inputs": any(out["strict_inputs"] for _, _, out in results),
+        "data_scope": scope, "case": {"id": "all", "name": "All cases", "number": None},
+        "ok": all(out["ok"] for _, _, out in results), "split_time": None,
+        "requested_part": body.get("part", "all"),
+    })
+
+
 # ---------------------------------------------------------------------- jobs
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -778,20 +1028,22 @@ def create_app():
             raise HTTPException(400, "The multi-case example requires example data.")
         p = new_project(body.get("name"))
         if body.get("example"):
-            for f in sorted(SAMPLES.glob("*")):
-                add_file(p, f.name, f.read_bytes())
-            apply_example_mapping(p)
-            p["model"]["text"] = SAMPLE_MODEL
-            p["model"]["target"] = "Tobj"
-            p["model"]["params"] = {"U": {"value": 0.1, "lo": 0.005, "hi": 1.0, "fit": True},
-                                    "C": {"value": 1000, "lo": 100, "hi": 20000, "fit": True},
-                                    "gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": True}}
-            sync_targets(p)
-            save(p)
-            do_merge(p)
             if body.get("multi_case"):
                 add_multi_case_example(p)
+                do_merge(p)
                 save(p)
+            else:
+                for f in sorted(SAMPLES.glob("*")):
+                    add_file(p, f.name, f.read_bytes())
+                apply_example_mapping(p)
+                p["model"]["text"] = SAMPLE_MODEL
+                p["model"]["target"] = "Tobj"
+                p["model"]["params"] = {"U": {"value": 0.1, "lo": 0.005, "hi": 1.0, "fit": True},
+                                        "C": {"value": 1000, "lo": 100, "hi": 20000, "fit": True},
+                                        "gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": True}}
+                sync_targets(p)
+                save(p)
+                do_merge(p)
         return load(p["id"])
 
     @app.get("/api/projects/{pid}")
@@ -1349,33 +1601,30 @@ def create_app():
         body = await request.json()
         p = load(pid)
         try:
+            if body.get("multi_case"):
+                return clean(multi_case_prediction(p, body))
             cid = body.get("case")
-            case = None
             if cid:
                 case = case_entry(p, cid)
-                original = merged_df(pid)
-                base, case_info = filtered_merged_df(pid, case.get("filters", []))
-                df = prediction_frame(p, body, base_df=base)
-                mf = case_fitter(p, case, df_override=df, filters_applied=True,
-                                 filter_info=case_info, original_rows=len(original))
-            else:
-                df = prediction_frame(p, body)
-                mf = build_fitter(p, df_override=df)
+                mf, out = case_prediction(p, case, body, body.get("data_scope", "case"))
+                return clean(out)
+            scope = body.get("data_scope", "project")
+            if scope == "case":
+                scope = "project"
+            base, _, _ = _prediction_scope(p, None, scope)
+            df = prediction_frame(p, body, base_df=base)
+            mf = build_fitter(p, df_override=df)
             strict = bool(df.attrs.get("strict_inputs"))
             out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1),
                               "all" if strict else body.get("part", "all"),
                               extra=[c for c in body.get("extra", []) if c in mf.DF.columns],
-                              row_mask=getattr(mf, "case_row_mask", None) if cid else None,
-                              filter_rows=bool(cid), include_split=not strict)
+                              row_mask=None, filter_rows=False, include_split=not strict)
         except (KeyError, TypeError) as exc:
             raise HTTPException(400, f"The model could not run: {exc}")
         out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
         out["parameters"] = {k: mf.constants[k] for k in mf.constants}
         out["case_refs"] = getattr(mf, "case_refs", [])
-        if cid:
-            out["case"] = {"id": cid, "name": case["name"], "number": case_number(p, cid)}
-            out["filter_info"] = getattr(mf, "case_filter_info", {})
-            out["inherited"] = getattr(mf, "case_inherited", {})
+        out["data_scope"] = scope
         return clean(out)
 
     @app.get("/api/projects/{pid}/simulate.csv")
@@ -1452,7 +1701,9 @@ def create_app():
             lo = float(pr["lo"]) if pr.get("lo") is not None else v * 0.5
             hi = float(pr["hi"]) if pr.get("hi") is not None else v * 1.5
             lo, hi = max(lo, v - (hi - lo) * 0.5), min(hi, v + (hi - lo) * 0.5)
-            xs, ys = mf.sweep(name, lo, hi, mf.target, n=31, metric="rmse", stop=mf.split_row)
+            mask = getattr(mf, "case_row_mask", None)
+            xs, ys = mf.sweep(name, lo, hi, mf.target, n=31, metric="rmse", stop=mf.split_row,
+                              row_mask=None if mask is None else mask[:mf.split_row])
             out[name] = {"x": xs, "y": ys, "value": v}
         return clean(out)
 
@@ -1658,8 +1909,12 @@ def target_for(model, info, df):
     raise ValueError("No equation has the same name as a measured data column")
 
 
-def run_one(label, model, df, case=None):
+def run_one(label, model, df, case=None, row_mask=None):
     _, _, info = compile_model(model["text"])
+    mask = None
+    if row_mask is not None:
+        mask = row_mask.reindex(df.index, fill_value=False) if isinstance(row_mask, pd.Series) \
+            else pd.Series(row_mask, index=df.index)
     need = [name for name in info["inputs"] if name != "dt"]
     if need:
         complete = df[need].notna().all(axis=1)
@@ -1667,8 +1922,10 @@ def run_one(label, model, df, case=None):
             raise ValueError("No rows have all required model inputs")
         first, last = complete.idxmax(), complete[::-1].idxmax()
         df = df.loc[first:last].copy()
+        if mask is not None:
+            mask = mask.reindex(df.index, fill_value=False)
         df[need] = df[need].ffill().bfill()
-    if len(df) < 3:
+    if len(df) < 3 or (mask is not None and int(mask.sum()) < 3):
         raise ValueError("Too little data where all model inputs are available")
     target = target_for(model, info, df)
     mf = MultiFitter(model=model["text"])
@@ -1683,17 +1940,21 @@ def run_one(label, model, df, case=None):
     owner = case if case is not None else project
     fit = owner.get("fit") or {}
     reset_every = None if fit.get("mode", "free") == "free" else max(1, int(fit.get("horizon") or 1))
-    result = mf.run(err=target, outputs=list(mf.lambdaDict), reset_every=reset_every)
+    result = mf.run(err=target, outputs=list(mf.lambdaDict), reset_every=reset_every,
+                    row_mask=None if mask is None else mask.to_numpy(dtype=bool))
     residual = result["residual"]
     finite = np.isfinite(residual)
     rmse = float(np.sqrt(np.mean(residual[finite] ** 2))) if finite.any() else None
-    print(f"{label}: rows={len(df)} target={target} RMSE={rmse:.6g}" if rmse is not None
-          else f"{label}: rows={len(df)} target={target} RMSE=unavailable")
+    rows = int(mask.sum()) if mask is not None else len(df)
+    print(f"{label}: rows={rows} target={target} RMSE={rmse:.6g}" if rmse is not None
+          else f"{label}: rows={rows} target={target} RMSE=unavailable")
     if not result["ok"]:
         print(f"  warning: the model reported a numeric failure")
     out = pd.DataFrame({name: result[name] for name in mf.lambdaDict}, index=df.index)
     out["measured_" + target] = result["measured"]
     out["residual"] = residual
+    if mask is not None:
+        out = out.loc[mask.to_numpy(dtype=bool)]
     return out
 
 
@@ -1713,7 +1974,8 @@ def main():
         label = f"C{number} · {case['name']}"
         try:
             case_data, _ = apply_filters(project_data, case.get("filters") or [])
-            out = run_one(label, case["model"], case_data, case)
+            case_mask = project_data.index.isin(case_data.index)
+            out = run_one(label, case["model"], project_data, case, row_mask=case_mask)
             destination = ROOT / "results" / f"case_{number}.csv"
             destination.parent.mkdir(exist_ok=True)
             out.to_csv(destination)

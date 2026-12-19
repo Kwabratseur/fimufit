@@ -149,6 +149,7 @@ async function route() {
   const m = location.hash.match(/^#\/p\/([a-z0-9]+)(?:\/(\w+))?/);
   if (!m) return renderHome();
   if (!S.project || S.project.id !== m[1]) {
+    S.predictCase = undefined; S.predictScope = undefined;
     try { S.project = await api("GET", `/api/projects/${m[1]}`); S.summary = null; }
     catch (e) { toast(e.message, true); location.hash = "#/"; return; }
   }
@@ -215,7 +216,7 @@ function onboardingGuide() {
     ["Test", "Check starting guesses, graphs, and intermediate outputs."],
     ["Fit", "Fit each case, or run the dependency-aware batch."],
     ["Results", "Compare every case and intermediate simulation in one chart."],
-    ["Predict", "Try generated inputs and strict trained/test/whole dataset selections."],
+    ["Predict", "Combine cases or try one model with explicit data scopes and generated inputs."],
   ];
   return h("section", { class: "panel onboarding-guide" },
     h("div", { class: "row center" },
@@ -1486,6 +1487,9 @@ async function renderModel(main) {
     ? "Each case has its own model. Fit simple cases first; later cases can reference their parameters."
     : "Write the project model, or create a case to give it a separate model.",
   newCase));
+  const blindLab = cases.some((c) => (c.filters || []).some((f) => f.column === "Blind"));
+  if (blindLab) main.append(h("div", { class: "note" }, h("p", {},
+    "Synthetic sun/blinds lab: Blind 0 = open, 1 = closed. Fit U on C1 at night, then fit G on C2/C3 during the day; C1 supplies U and C.")));
 
   if (!cases.length) {
     main.append(h("div", { class: "note" }, h("p", {}, "No cases yet. The project model below is the template for new cases; use + New case to create an independent model.")));
@@ -1497,10 +1501,10 @@ async function renderModel(main) {
       catch { summaries[c.id] = null; }
     }));
     const flow = h("section", { class: "panel" },
-      h("h2", {}, "Integrated case + equation flowchart"),
-      h("p", { class: "muted" }, "Top to bottom is the fit order. Each case includes its equation diagram; dependency labels show inherited and case-qualified parameters, with results beside the model."),
+      h("h2", {}, "One connected model flowchart"),
+      h("p", { class: "muted" }, "Fit order runs from top to bottom. SVG arrows connect the models and label inherited or case-qualified parameters; the editable equation panels remain below."),
       chain?.cycle ? h("div", { class: "note bad" }, "A dependency cycle was detected. Edit the case references before running a batch.") : null,
-      h("div", { class: "diagram" }, chain ? integratedCaseFlowchart(chain, summaries) : h("div", { class: "loading" }, "Loading dependencies…")));
+      h("div", { class: "diagram" }, chain ? integratedModelFlowchart(chain, summaries) : h("div", { class: "loading" }, "Loading dependencies…")));
     main.append(flow);
     for (const [i, c] of cases.entries()) {
       main.append(modelEditor(caseModelRef(c.id), {
@@ -1624,13 +1628,39 @@ function modelEditor(ref, opts = {}) {
   return panel;
 }
 
-function caseFlowchart(chain) {
-  const nodes = chain.nodes, order = chain.order;
-  if (!nodes.length) return h("p", { class: "muted" }, "Create a case to start the flowchart.");
-  const rowH = 104, boxW = 260, boxH = 48, W = 1000, H = order.length * rowH + 20;
+function integratedModelFlowchart(chain, summaries) {
+  if (!chain.order.length) return h("p", { class: "muted" }, "Create a case to start the flowchart.");
+  const byId = Object.fromEntries(chain.nodes.map((n) => [n.id, n]));
+  const casesById = Object.fromEntries((S.project.cases || []).map((c) => [c.id, c]));
+  const esc = (t) => String(t ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  const clip = (t, n) => { const s = String(t ?? ""); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
+  const filterLabel = (filters = []) => filters.length ? filters.map((f) => {
+    const value = Array.isArray(f.value) ? `[${f.value.join(", ")}]` : (f.value ?? f.threshold ?? "");
+    return `${f.column} ${f.op} ${value}`;
+  }).join(" AND ") : "all rows";
+
+  // Topological layers keep the fit order visible while allowing branches.
+  const depth = {};
+  chain.order.forEach((cid) => {
+    const incoming = chain.edges.filter((e) => e.to === cid && depth[e.from] != null);
+    depth[cid] = incoming.length ? Math.max(...incoming.map((e) => depth[e.from] + 1)) : 0;
+  });
+  const rows = {};
+  chain.order.forEach((cid) => { const d = depth[cid] || 0; (rows[d] = rows[d] || []).push(cid); });
+  const rowIds = Object.keys(rows).map(Number).sort((a, b) => a - b);
+  const cardW = 400, cardH = 400, gapX = 54, gapY = 100, margin = 28;
+  const rowWidth = (ids) => ids.length * cardW + Math.max(0, ids.length - 1) * gapX;
+  const contentW = Math.max(...rowIds.map((d) => rowWidth(rows[d])));
+  const W = contentW + margin * 2;
+  const H = rowIds.length * cardH + (rowIds.length - 1) * gapY + margin * 2;
   const pos = {};
-  order.forEach((cid, i) => { pos[cid] = { x: 20, y: 10 + i * rowH }; });
-  const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  rowIds.forEach((d, ri) => {
+    const ids = rows[d], width = rowWidth(ids);
+    const startX = margin + (contentW - width) / 2;
+    ids.forEach((cid, ci) => { pos[cid] = { x: startX + ci * (cardW + gapX), y: margin + ri * (cardH + gapY), row: ri }; });
+  });
+
+  // One path per case pair, with all of its parameter labels on the path.
   const groups = new Map();
   chain.edges.forEach((e) => {
     if (!pos[e.from] || !pos[e.to]) return;
@@ -1638,70 +1668,67 @@ function caseFlowchart(chain) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(e);
   });
-  let edges = "", boxes = "";
-  // One arrow per case pair; all inherited/qualified parameters on that arrow
-  // are listed together so parallel edges never become an unreadable pile.
+  let edges = "";
   groups.forEach((group) => {
     const A = pos[group[0].from], B = pos[group[0].to];
+    let sx, sy, tx, ty, d;
+    if (A.row !== B.row) {
+      const downward = B.row > A.row;
+      sx = A.x + cardW / 2; sy = downward ? A.y + cardH : A.y;
+      tx = B.x + cardW / 2; ty = downward ? B.y : B.y + cardH;
+      const bend = Math.max(36, Math.abs(ty - sy) * 0.35) * (downward ? 1 : -1);
+      d = `M${sx},${sy} C${sx},${sy + bend} ${tx},${ty - bend} ${tx},${ty}`;
+    } else {
+      sx = A.x + cardW; sy = A.y + cardH / 2;
+      tx = B.x; ty = B.y + cardH / 2;
+      const bend = Math.max(50, Math.abs(tx - sx) * 0.35) * (tx >= sx ? 1 : -1);
+      d = `M${sx},${sy} C${sx + bend},${sy} ${tx - bend},${ty} ${tx},${ty}`;
+    }
     const parameterOnly = group.every((e) => e.kind === "parameter");
-    const dashed = parameterOnly ? " stroke-dasharray=\"5 3\"" : "";
-    const x = A.x + boxW / 2;
-    edges += `<path d="M${x},${A.y + boxH} C${x},${A.y + boxH + 30} ${x},${B.y - 30} ${x},${B.y}" fill="none" stroke="var(--ink-3)" stroke-width="1.5"${dashed} marker-end="url(#casearr)"/>`;
     const label = [...new Set(group.map((e) => e.kind === "parameter" ? e.ref : "inherits"))].join(" · ");
-    edges += `<text x="${A.x + boxW + 18}" y="${(A.y + B.y) / 2 + boxH / 2}" font-size="11" style="fill:var(--model)">${esc(label)}</text>`;
+    edges += `<path d="${d}" fill="none" stroke="var(--ink-3)" stroke-width="1.8"${parameterOnly ? " stroke-dasharray=\"6 4\"" : ""} marker-end="url(#integrated-arr)"/>`;
+    edges += `<text x="${(sx + tx) / 2}" y="${(sy + ty) / 2}" text-anchor="middle" font-size="11" style="fill:var(--model);paint-order:stroke;stroke:var(--sheet);stroke-width:4px">${esc(clip(label, 58))}</text>`;
   });
-  nodes.forEach((n) => {
-    if (!pos[n.id]) return;
-    const { x, y } = pos[n.id];
-    boxes += `<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="5" fill="var(--sheet)" stroke="${n.stale ? "var(--bad)" : n.fitted ? "var(--model)" : "var(--ink-2)"}" stroke-width="${n.fitted || n.stale ? 2.5 : 1.5}"/>`;
-    boxes += `<text x="${x + 10}" y="${y + 18}" font-size="12" font-weight="700">C${n.number} · ${esc(n.name)}</text>`;
-    const label = [n.target, n.params.length ? `$ ${n.params.join(", ")}` : "", n.filters ? `${n.filters} filter${n.filters > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
-    if (label) boxes += `<text x="${x + 10}" y="${y + 36}" font-size="11" style="fill:var(--ink-2)">${esc(label)}</text>`;
-    if (n.stale) boxes += `<text x="${x + 10}" y="${y + 45}" font-size="10" style="fill:var(--bad)">stale — refit required</text>`;
-  });
-  const svg = `<svg viewBox="0 0 ${W} ${H}" style="max-height:${H}px" role="img" aria-label="Vertical case dependency flowchart">
-    <defs><marker id="casearr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
-    ${edges}${boxes}</svg>`;
-  return h("div", {}, h("div", { html: svg }), h("p", { class: "legend-inline" },
-    h("span", {}, "Solid: inherited case · dashed: &C case-qualified parameter · labels list every connected parameter")));
-}
 
-function integratedCaseFlowchart(chain, summaries) {
-  const byId = Object.fromEntries(chain.nodes.map((n) => [n.id, n]));
-  return h("div", { class: "integrated-flow" },
-    h("section", { class: "integrated-case-chain" },
-      h("h3", {}, "Case order and parameter dependencies"),
-      caseFlowchart(chain)),
-    chain.order.map((cid, index) => {
-    const node = byId[cid], summary = summaries[cid];
-    const incoming = chain.edges.filter((e) => e.to === cid);
-    const dependencies = incoming.map((e) => {
-      const source = byId[e.from];
-      return e.kind === "parameter" ? `${e.ref} from C${source?.number || "?"}` : `inherits ${source?.name || e.from}`;
-    });
-    return h("section", { class: "flow-case" },
-      h("div", { class: "row center" },
-        h("h3", {}, `C${node.number} · ${node.name}`),
-        node.stale ? h("span", { class: "tag bad" }, "stale") : null,
-        node.fitted ? h("span", { class: "tag ok" }, "fitted") : null),
-      dependencies.length
-        ? h("p", { class: "muted flow-dependencies" }, `Depends on: ${dependencies.join(" · ")}`)
-        : h("p", { class: "muted flow-dependencies" }, "Starting case"),
-      h("div", { class: "flow-case-grid" },
-        h("div", { class: "flow-equation-diagram" }, summary
-          ? modelDiagram(summary, { vertical: true })
-          : h("div", { class: "note bad" }, "This model could not be loaded.")),
-        h("aside", { class: "flow-results" },
-          h("h4", {}, "Results / parameters"),
-          summary ? [
-            h("div", { class: "flow-params" }, Object.entries(summary.params).map(([k, v]) =>
-              h("div", {}, h("code", {}, "$" + k), h("span", {}, ` = ${fmt(v.value, 4)}`)))),
-            h("div", { class: "flow-params" }, Object.entries(summary.fixed).map(([k, v]) =>
-              h("div", {}, h("code", {}, "*" + k), h("span", {}, ` = ${fmt(v, 4)}`)))),
-            summary.case_refs?.length ? h("p", { class: "muted" }, `References: ${summary.case_refs.join(", ")}`) : null,
-          ] : null)),
-      index < chain.order.length - 1 ? h("div", { class: "flow-connector", "aria-hidden": "true" }, "↓ fit order") : null);
-  }));
+  let cards = "";
+  chain.order.forEach((cid, index) => {
+    const node = byId[cid], summary = summaries[cid], c = casesById[cid] || {}, at = pos[cid];
+    const stroke = node.stale ? "var(--bad)" : node.fitted ? "var(--model)" : "var(--ink-2)";
+    cards += `<rect x="${at.x}" y="${at.y}" width="${cardW}" height="${cardH}" rx="10" fill="var(--sheet)" stroke="${stroke}" stroke-width="${node.fitted || node.stale ? 2.5 : 1.5}"/>`;
+    cards += `<text x="${at.x + 16}" y="${at.y + 27}" font-size="15" font-weight="700">C${node.number} · ${esc(clip(node.name, 32))}</text>`;
+    cards += `<text x="${at.x + 16}" y="${at.y + 49}" font-size="11" style="fill:var(--ink-2)">${esc(clip(filterLabel(c.filters), 54))}</text>`;
+    const fit = summary?.info?.fit?.length ? summary.info.fit.map((x) => `$${x}`).join(", ") : "not fitted";
+    cards += `<text x="${at.x + 16}" y="${at.y + 68}" font-size="11" style="fill:var(--model)">fit: ${esc(fit)} · target: ${esc(node.target || "–")}</text>`;
+    if (summary) {
+      const markerId = `case-${index}-arr`;
+      const measure = modelDiagramSvg(summary, { vertical: true, markerId });
+      const areaW = cardW - 28, areaH = 210;
+      const scale = Math.min(areaW / measure.width, areaH / measure.height);
+      const dw = measure.width * scale, dh = measure.height * scale;
+      const dx = at.x + (cardW - dw) / 2, dy = at.y + 82 + (areaH - dh) / 2;
+      cards += modelDiagramSvg(summary, { vertical: true, markerId, nested: true, x: dx, y: dy, width: dw, height: dh }).svg;
+      const lines = [];
+      Object.entries(summary.params || {}).forEach(([k, v]) => lines.push(`$${k} = ${fmt(v.value, 4)}`));
+      Object.entries(summary.fixed || {}).forEach(([k, v]) => lines.push(`*${k} = ${fmt(v, 4)}`));
+      if (summary.case_refs?.length) lines.push(`refs: ${summary.case_refs.join(", ")}`);
+      lines.slice(0, 4).forEach((line, i) => {
+        cards += `<text x="${at.x + 16}" y="${at.y + 318 + i * 18}" font-size="11" style="fill:var(--ink-2)">${esc(clip(line, 58))}</text>`;
+      });
+    } else {
+      cards += `<text x="${at.x + 16}" y="${at.y + 160}" font-size="12" style="fill:var(--bad)">Model could not be loaded</text>`;
+    }
+    if (node.stale) cards += `<text x="${at.x + cardW - 16}" y="${at.y + 27}" text-anchor="end" font-size="11" style="fill:var(--bad)">stale</text>`;
+    else if (node.fitted) cards += `<text x="${at.x + cardW - 16}" y="${at.y + 27}" text-anchor="end" font-size="11" style="fill:var(--model)">fitted</text>`;
+  });
+
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Integrated multi-case model flowchart">
+    <title>Connected case models and parameter dependencies</title>
+    <defs><marker id="integrated-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
+    ${edges}${cards}</svg>`;
+  return h("div", { class: "integrated-model-svg" }, h("div", { html: svg }),
+    h("p", { class: "legend-inline" },
+      h("span", {}, "Solid: case inheritance · dashed: parameter-only connection"),
+      h("span", {}, "Arrow labels show shared &C parameters; edit each case below")));
 }
 
 function paramPanel(s, ref) {
@@ -1745,9 +1772,10 @@ function paramPanel(s, ref) {
       h("div", { class: "row" }, s.no_initial.map((k) => h("label", { class: "field" }, h("span", {}, k), num(initial, k, "1.0"))))] : null);
 }
 
-function modelDiagram(s, opts = {}) {
+function modelDiagramSvg(s, opts = {}) {
   // Layered layout; vertical mode rotates the dataflow to top-to-bottom.
   const vertical = !!opts.vertical;
+  const markerId = opts.markerId || "arr";
   const outputs = s.info.outputs, inputs = s.info.inputs.filter((x) => x !== "dt");
   const deps = {};
   outputs.forEach((o) => { deps[o] = []; });
@@ -1788,21 +1816,21 @@ function modelDiagram(s, opts = {}) {
     if (!pos[a] || !pos[b]) return;
     if (a === b) {
       const { x, y } = pos[a];
-      edges += `<path d="M${x + boxW - 20},${y} c0,-16 28,-16 28,0 l0,8" fill="none" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#arr)"/>`;
+      edges += `<path d="M${x + boxW - 20},${y} c0,-16 28,-16 28,0 l0,8" fill="none" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#${markerId})"/>`;
       return;
     }
     const A = pos[a], B = pos[b];
     if (vertical) {
       const back = !forward(a, b) || B.y <= A.y;
       edges += back
-        ? `<path d="M${A.x + boxW},${A.y + boxH / 2} L${A.x + boxW + 22},${A.y + boxH / 2} L${A.x + boxW + 22},${B.y + boxH / 2} L${B.x + boxW},${B.y + boxH / 2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr)"/>`
-        : `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${A.y + boxH + 24} ${B.x + boxW / 2},${B.y - 24} ${B.x + boxW / 2},${B.y}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#arr)"/>`;
+        ? `<path d="M${A.x + boxW},${A.y + boxH / 2} L${A.x + boxW + 22},${A.y + boxH / 2} L${A.x + boxW + 22},${B.y + boxH / 2} L${B.x + boxW},${B.y + boxH / 2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#${markerId})"/>`
+        : `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${A.y + boxH + 24} ${B.x + boxW / 2},${B.y - 24} ${B.x + boxW / 2},${B.y}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#${markerId})"/>`;
     } else {
       const x1 = A.x + boxW, y1 = A.y + boxH / 2, x2 = B.x, y2 = B.y + boxH / 2;
       const back = !forward(a, b) || x2 <= x1;
       edges += back
-        ? `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${B.y + boxH}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr)"/>`
-        : `<path d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2 - 2},${y2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#arr)"/>`;
+        ? `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${B.y + boxH}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#${markerId})"/>`
+        : `<path d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2 - 2},${y2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#${markerId})"/>`;
     }
   });
   const esc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
@@ -1814,9 +1842,17 @@ function modelDiagram(s, opts = {}) {
     nodes += `<text x="${x + boxW / 2}" y="${y + boxH / 2 + 4}" text-anchor="middle" font-weight="${isTarget || isState ? 700 : 400}">${esc(n)}</text>`;
     if (params[n]) nodes += `<text x="${x + boxW / 2}" y="${y + boxH + 13}" text-anchor="middle" style="fill:var(--model);font-size:11px">${esc(params[n].join(" "))}</text>`;
   });
-  const svg = `<svg viewBox="0 0 ${W} ${H}" style="max-height:${H}px" role="img" aria-label="Model dependency diagram">
-    <defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
+  const nestedAttrs = opts.nested
+    ? ` x="${opts.x ?? 0}" y="${opts.y ?? 0}" width="${opts.width ?? W}" height="${opts.height ?? H}" style="width:${opts.width ?? W}px;height:${opts.height ?? H}px"`
+    : ` style="max-height:${H}px"`;
+  const svg = `<svg${nestedAttrs} viewBox="0 0 ${W} ${H}" role="img" aria-label="Model dependency diagram">
+    <defs><marker id="${markerId}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
     ${edges}${nodes}</svg>`;
+  return { svg, width: W, height: H };
+}
+
+function modelDiagram(s, opts = {}) {
+  const { svg } = modelDiagramSvg(s, opts);
   return h("div", {}, h("div", { html: svg }), h("p", { class: "legend-inline" },
     h("span", {}, h("i", { class: "swatch", style: { background: "var(--measured)", height: ".55rem", borderRadius: "99px" } }), "data column"),
     h("span", {}, h("i", { class: "swatch", style: { background: "var(--ink-2)", height: ".55rem" } }), "equation"),
@@ -1849,6 +1885,31 @@ function drawSim(el, r, opts = {}) {
     yaxis2: { domain: [0, 0.24], gridcolor: grid, zeroline: true, zerolinecolor: css("--rule"), title: { text: "error" } },
     xaxis: { gridcolor: grid, anchor: "y2" },
   });
+}
+
+function drawMultiSim(el, r) {
+  const c = r.chart, target = r.target;
+  const traces = [
+    { x: c.x, y: c.series.__measured, name: `measured ${target}`, type: "scattergl", mode: "markers",
+      marker: { size: 3, color: css("--measured") } },
+    { x: c.x, y: c.series[target], name: "combined model", type: "scattergl", mode: "lines",
+      line: { width: 2.6, color: css("--ink") }, connectgaps: false },
+  ];
+  (r.simulations || []).forEach((sim, i) => {
+    const mask = sim.case_mask || sim.chart.x.map(() => true);
+    const x = sim.chart.x.filter((_, j) => mask[j]);
+    const value = (name) => (sim.chart.series[name] || []).filter((_, j) => mask[j]);
+    traces.push({ x, y: value(target), name: `C${sim.number} · ${sim.name} · model part`,
+      type: "scattergl", mode: "markers", marker: { size: 3.5, color: color(i) }, connectgaps: false });
+    (sim.outputs || []).filter((name) => name !== target && !name.startsWith("__")).forEach((name, j) => {
+      traces.push({ x, y: value(name), name: `C${sim.number} · ${name}`, type: "scattergl",
+        mode: "markers", marker: { size: 2.5, color: color(i + j + 1) }, visible: "legendonly",
+        connectgaps: false });
+    });
+  });
+  draw(el, traces, { height: 560, hovermode: "x unified",
+    yaxis: { title: { text: target }, gridcolor: css("--rule-2") },
+    xaxis: { gridcolor: css("--rule-2") } });
 }
 
 function metricCards(m, label = "") {
@@ -2032,7 +2093,7 @@ function fitInterface(main, case_ = null, opts = {}) {
         h("label", { class: "field" }, h("span", {}, "What counts as a good fit"), metric),
         h("label", { class: "field" }, h("span", {}, "Fit for"), mode), horizonRow)),
     helpDetails("Free simulation vs short-term prediction?",
-      h("p", { class: "muted" }, "Free simulation integrates continuously through the loaded rows. Short-term prediction resets to measured states and is recommended for filtered cases, where rows may be far apart.")),
+      h("p", { class: "muted" }, "Free simulation uses the full time grid and preserves state continuity; case filters mask the score. Short-term prediction resets to measured states at each horizon and is useful for one-step forecasts.")),
     h("section", { class: "panel" }, h("h2", {}, "Search range"), h("div", { class: "table-scroll" }, boundsTable),
       h("div", { class: "row", style: { marginTop: "1rem" } }, startBtn)),
     runBox, resultBox);
@@ -2159,13 +2220,13 @@ function batchFitPanel(chain) {
   method.value = localStorage.getItem("fimufit.method") || "least_squares";
   if (!methods.includes(method.value)) method.value = methods[0];
   const fitType = h("select", { "aria-label": "Batch fit type" },
-    h("option", { value: "ahead" }, "One-step ahead · recommended for filtered cases"),
-    h("option", { value: "free" }, "Free simulation"));
+    h("option", { value: "ahead" }, "One-step ahead · forecast-style"),
+    h("option", { value: "free" }, "Free simulation · full time grid"));
   const status = h("div", { class: "batch-status" });
   const run = h("button", { onclick: () => runBatchFit(chain, mode.value, method.value, status, run, fitType.value) }, "Run all cases");
   return h("section", { class: "panel batch-fit" },
     h("h2", {}, "Batch fitting"),
-    h("p", { class: "muted" }, "Chronological runs one case at a time in dependency order. Parallel starts independent cases together and queues each dependent when its dependencies finish. One-step ahead avoids integrating across gaps left by case filters."),
+    h("p", { class: "muted" }, "Chronological runs one case at a time in dependency order. Parallel starts independent cases together and queues each dependent when its dependencies finish. Free simulation preserves the full grid; one-step ahead is available for forecast-style fitting."),
     h("div", { class: "row" },
       h("label", { class: "field" }, h("span", {}, "Mode"), mode),
       h("label", { class: "field" }, h("span", {}, "Method"), method),
@@ -2372,28 +2433,57 @@ async function renderPredict(main) {
   const p = S.project;
   if (!p.merged) { main.append(stepHead("Predict", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
   const cases = p.cases || [];
-  const selectedId = S.predictCase && cases.some((c) => c.id === S.predictCase)
+  const isMulti = cases.length > 1 && (S.predictCase === "all" || typeof S.predictCase === "undefined");
+  const selectedId = isMulti ? null : (S.predictCase && cases.some((c) => c.id === S.predictCase)
     ? S.predictCase
-    : (S.predictCase === null ? null : (cases.length ? cases[0].id : null));
+    : (S.predictCase === null ? null : (cases.length ? cases[0].id : null)));
   const selectedCase = selectedId ? cases.find((c) => c.id === selectedId) : null;
-  const model = selectedCase ? selectedCase.model : p.model;
-  const sourceKey = `${p.id}:${selectedCase ? selectedCase.id : "project"}`;
+  const model = isMulti ? null : (selectedCase ? selectedCase.model : p.model);
+  const sourceKey = `${p.id}:${isMulti ? "multi" : selectedCase ? selectedCase.id : "project"}`;
   S.predictSources = S.predictSources || {};
   const sources = S.predictSources[sourceKey] = S.predictSources[sourceKey] || {};
-  const checkUrl = selectedCase ? `/api/projects/${p.id}/cases/${selectedCase.id}/model/check` : `/api/projects/${p.id}/model/check`;
-  let summary;
-  try { summary = await api("POST", checkUrl, { text: model.text, save: false }); }
-  catch (e) {
-    main.append(stepHead("Predict", "The selected model needs attention before it can run."), h("div", { class: "note bad" }, e.message));
-    return;
+  let inputs = [];
+  if (isMulti) {
+    try {
+      const summaries = await Promise.all(cases.map(async (c) => ({
+        case: c,
+        summary: await api("POST", `/api/projects/${p.id}/cases/${c.id}/model/check`, { text: c.model.text, save: false }),
+      })));
+      inputs = [...new Set(summaries.flatMap(({ summary }) => summary.info.inputs))].filter((x) => x !== "dt");
+    } catch (e) {
+      main.append(stepHead("Predict", "A case model needs attention before it can run."), h("div", { class: "note bad" }, e.message));
+      return;
+    }
+  } else {
+    const checkUrl = selectedCase ? `/api/projects/${p.id}/cases/${selectedCase.id}/model/check` : `/api/projects/${p.id}/model/check`;
+    try {
+      const summary = await api("POST", checkUrl, { text: model.text, save: false });
+      inputs = summary.info.inputs.filter((x) => x !== "dt");
+    } catch (e) {
+      main.append(stepHead("Predict", "The selected model needs attention before it can run."), h("div", { class: "note bad" }, e.message));
+      return;
+    }
   }
-  const inputs = summary.info.inputs.filter((x) => x !== "dt");
+  const defaultScope = isMulti || selectedCase ? "case" : "project";
+  const allowedScopes = isMulti || selectedCase ? ["case", "project", "original"] : ["project", "original"];
+  let scope = allowedScopes.includes(S.predictScope) ? S.predictScope : defaultScope;
+  const scopeDescriptions = {
+    case: "Case-filtered scope: project filters plus each model's own case filters.",
+    project: "Project-filtered scope: project filters only; case filters do not restrict this run.",
+    original: "Original merged scope: every merged row, including rows removed by project and case filters.",
+  };
   const iv = p.merged.interval;
   const modeSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Prediction type" },
     [["free", "Simulation"], ["ahead", "Forecast from measurements"]].map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "pmode", value: v, checked: i === 0 }), l)));
   const partSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Period" },
-    [["train", "Trained period"], ["test", "Test period"], ["all", "Whole period"]]
+    [["train", "Trained period"], ["test", "Test period"], ["all", "Whole selected data"]]
       .map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "ppart", value: v, checked: v === "test" }), l)));
+  const scopeLabels = { case: "Case-filtered data", project: "Project-filtered data", original: "Original merged data" };
+  const scopeNote = h("p", { class: "muted" }, scopeDescriptions[scope]);
+  const scopeSel = h("select", { "aria-label": "Data scope", onchange: (e) => {
+    scope = e.target.value; S.predictScope = scope;
+    scopeNote.textContent = scopeDescriptions[scope]; run();
+  } }, allowedScopes.map((value) => h("option", { value, selected: value === scope }, scopeLabels[value])));
   const horizon = h("input", { type: "number", min: 1, value: Math.max(1, Math.round(3600 / iv)), style: { width: "6rem" } });
   const hLabel = h("small", {});
   const horizonField = h("label", { class: "field", hidden: true }, h("span", {}, "Look ahead (steps)"), horizon, hLabel);
@@ -2401,6 +2491,7 @@ async function renderPredict(main) {
   const sourceNote = h("p", { class: "muted" });
   const chart = h("div", { class: "plot tall" });
   const metricsBox = h("div", {});
+  const caseMetricsBox = h("div", {});
   const dl = h("a", { class: "button ghost small" }, "Download merged-data results (CSV)");
   let predictionCsvUrl = null;
   const downloadCurrentPrediction = (r) => {
@@ -2413,23 +2504,27 @@ async function renderPredict(main) {
     r.chart.x.forEach((x, i) => lines.push([x, ...names.map((name) => series[name][i])].map(cell).join(",")));
     if (predictionCsvUrl) URL.revokeObjectURL(predictionCsvUrl);
     predictionCsvUrl = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" }));
-    const caseSuffix = selectedCase ? `_case_${cases.indexOf(selectedCase) + 1}` : "";
+    const caseSuffix = isMulti ? "_multi" : selectedCase ? `_case_${cases.indexOf(selectedCase) + 1}` : "";
     dl.href = predictionCsvUrl;
     dl.setAttribute("download", `${p.name.replace(/[^A-Za-z0-9_-]+/g, "_")}${caseSuffix}_prediction.csv`);
-    dl.textContent = "Download current prediction (CSV)";
+    dl.textContent = isMulti ? "Download combined prediction (CSV)" : "Download current prediction (CSV)";
   };
 
-  const caseSel = cases.length ? h("select", { "aria-label": "Model case", onchange: (e) => { S.predictCase = e.target.value || null; route(); } },
-    h("option", { value: "" }, "Project model"), cases.map((c, i) => h("option", { value: c.id, selected: c.id === selectedId }, `C${i + 1} · ${c.name}`))) : null;
+  const caseSel = cases.length ? h("select", { "aria-label": "Model case", onchange: (e) => {
+    S.predictCase = e.target.value || null; delete S.predictScope; route();
+  } },
+    cases.length > 1 ? h("option", { value: "all", selected: isMulti }, "All cases · combined") : null,
+    h("option", { value: "", selected: !isMulti && !selectedCase }, "Project model"),
+    cases.map((c, i) => h("option", { value: c.id, selected: c.id === selectedId }, `C${i + 1} · ${c.name}`))) : null;
 
   const inputRows = inputs.map((name) => {
     const current = sources[name] || { source: "dataset", part: "all" };
     const value = current.source === "generate" ? "generate" : `dataset-${current.part || "all"}`;
     const genBox = h("div", {});
     const sel = h("select", { "aria-label": `Input source for ${name}` }, [
-      h("option", { value: "dataset-all", selected: value === "dataset-all" }, "Dataset · whole"),
-      h("option", { value: "dataset-train", selected: value === "dataset-train" }, "Dataset · trained"),
-      h("option", { value: "dataset-test", selected: value === "dataset-test" }, "Dataset · test"),
+      h("option", { value: "dataset-all", selected: value === "dataset-all" }, "Selected data · whole"),
+      h("option", { value: "dataset-train", selected: value === "dataset-train" }, "Selected data · trained"),
+      h("option", { value: "dataset-test", selected: value === "dataset-test" }, "Selected data · test"),
       h("option", { value: "generate", selected: value === "generate" }, "Generate profile…"),
     ]);
     sel.addEventListener("change", async () => {
@@ -2452,50 +2547,82 @@ async function renderPredict(main) {
     const mode = $("input[name=pmode]:checked", modeSeg).value, part = $("input[name=ppart]:checked", partSeg).value;
     horizonField.hidden = mode !== "ahead";
     hLabel.textContent = `= ${fmtDuration(+horizon.value * iv)}`;
-    explain.textContent = mode === "free"
-      ? "Simulation: the model only gets the inputs (weather, power, …) and runs on its own from the first measured value. Each input can use a dataset period or its generated profile."
-      : `Forecast: every ${fmtDuration(+horizon.value * iv)} the model is reset to the measured state and predicts the next ${fmtDuration(+horizon.value * iv)} ahead.`;
+    explain.textContent = isMulti
+      ? `Combined ${mode === "free" ? "simulation" : "forecast"}: each case runs with its own model and inputs, then matching rows are merged. Colored traces identify case parts; blank rows are outside every case filter.`
+      : mode === "free"
+        ? "Simulation: the model only gets the inputs (weather, power, …) and runs on its own from the first measured value. Each input can use a dataset period or its generated profile."
+        : `Forecast: every ${fmtDuration(+horizon.value * iv)} the model is reset to the measured state and predicts the next ${fmtDuration(+horizon.value * iv)} ahead.`;
     dl.removeAttribute("href");
     dl.textContent = "Preparing current prediction…";
     chart.replaceChildren(h("div", { class: "loading" }, "Running…"));
     try {
-      const body = { mode, horizon: +horizon.value, part, input_sources: sources, extra: inputs };
-      if (selectedCase) body.case = selectedCase.id;
+      const body = { mode, horizon: +horizon.value, part, input_sources: sources, extra: inputs, data_scope: scope };
+      if (isMulti) body.multi_case = true;
+      else if (selectedCase) body.case = selectedCase.id;
       const r = await api("POST", `/api/projects/${p.id}/simulate`, body);
       downloadCurrentPrediction(r);
       chart.replaceChildren();
-      drawSim(chart, r, { showSplit: part === "all" && !r.strict_inputs });
-      if (r.strict_inputs) {
-        metricsBox.replaceChildren(metricCards(r.metrics, "selected overlap: "));
-        const first = r.chart.x[0] || "start", last = r.chart.x[r.chart.x.length - 1] || "end";
-        sourceNote.textContent = `Strict input selection: simulated ${first} → ${last}, the overlap of the requested period and the selected input sources.`;
+      if (isMulti) {
+        drawMultiSim(chart, r);
+        metricsBox.replaceChildren(h("h3", {}, "Combined result"), metricCards(r.metrics, "combined: "));
+        caseMetricsBox.replaceChildren(...r.simulations.map((sim) => h("section", { class: "panel" },
+          h("h3", {}, `C${sim.number} · ${sim.name}`), metricCards(sim.metrics, "case run: "))));
+        const cov = r.coverage;
+        const periodLabel = part === "train" ? "trained" : part === "test" ? "test" : "whole selected data";
+        sourceNote.textContent = `${scopeDescriptions[scope]} ${periodLabel} coverage in selected scope: ${cov.covered}/${cov.rows} rows; ${cov.uncovered} uncovered; ${cov.overlap} overlapping rows (first case in order wins).${r.strict_inputs ? " Strict input overlap applies." : ""}`;
       } else {
-        const periodLabel = part === "train" ? "trained" : part === "test" ? "test" : "whole period";
-        metricsBox.replaceChildren(metricCards(r.metrics, `${periodLabel}: `));
-        sourceNote.textContent = "";
+        caseMetricsBox.replaceChildren();
+        drawSim(chart, r, { showSplit: part === "all" && !r.strict_inputs });
+        if (r.strict_inputs) {
+          metricsBox.replaceChildren(metricCards(r.metrics, "selected overlap: "));
+          const first = r.chart.x[0] || "start", last = r.chart.x[r.chart.x.length - 1] || "end";
+          sourceNote.textContent = `Strict input selection: simulated ${first} → ${last}, the overlap of the requested period and the selected input sources. ${scopeDescriptions[scope]}`;
+        } else {
+          const periodLabel = part === "train" ? "trained" : part === "test" ? "test" : "whole selected data";
+          metricsBox.replaceChildren(metricCards(r.metrics, `${periodLabel}: `));
+          sourceNote.textContent = scopeDescriptions[scope];
+        }
       }
-    } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); sourceNote.textContent = ""; dl.textContent = "Prediction unavailable"; }
+    } catch (e) {
+      chart.replaceChildren(h("div", { class: "note bad" }, e.message));
+      caseMetricsBox.replaceChildren(); sourceNote.textContent = ""; dl.textContent = "Prediction unavailable";
+    }
   }, 150);
   [modeSeg, partSeg].forEach((x) => x.addEventListener("change", run));
   horizon.addEventListener("input", run);
 
-  const fitted = selectedCase ? selectedCase.fit : p.fit;
-  const params = Object.entries(model.params || {});
+  const fitted = isMulti ? cases.every((c) => c.fit && !c.fit.stale) : selectedCase ? selectedCase.fit : p.fit;
+  const multiParamRows = cases.flatMap((c, i) => Object.entries(c.model.params || {}).map(([k, v]) =>
+    h("tr", {},
+      h("td", {}, `C${i + 1} · ${c.name}`),
+      h("td", {}, h("code", {}, "$" + k)),
+      h("td", { class: "num" }, fmt(v.value, 5)))));
+  const paramsContent = isMulti
+    ? h("div", { class: "table-scroll" }, h("table", { class: "data" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Case"), h("th", {}, "Parameter"), h("th", { class: "num" }, "Value"))),
+      h("tbody", {}, multiParamRows)))
+    : h("table", { class: "data", style: { maxWidth: "32rem" } },
+      h("tbody", {}, Object.entries(model.params || {}).map(([k, v]) =>
+        h("tr", {}, h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" }, fmt(v.value, 5))))));
+  const fitNote = !fitted ? h("div", { class: "note warn" }, h("p", {},
+    isMulti ? "Some cases are using starting guesses. Fit all cases for a fully trained combined result. "
+      : "No fit yet for this model. ", h("a", { href: `#/p/${p.id}/fit` }, "Go to Fit"))) : null;
   main.append(
-    stepHead("Predict", selectedCase ? `Prediction for ${selectedCase.name}.` : (p.fit ? "Use the fitted model on data it has not seen." : "These results use the starting guesses; fit first for real predictions."),
+    stepHead("Predict", isMulti ? "Combined prediction for all cases." : selectedCase ? `Prediction for ${selectedCase.name}.` : (p.fit ? "Use the fitted model on data it has not seen." : "These results use the starting guesses; fit first for real predictions."),
       h("a", { class: "button ghost small", href: `/api/projects/${p.id}/export` }, "Export project (.zip)")),
-    caseSel ? h("section", { class: "panel" }, h("label", { class: "field", style: { maxWidth: "28rem" } }, h("span", {}, "Model case"), caseSel)) : null,
-    !fitted ? h("div", { class: "note warn" }, h("p", {}, "No fit yet for this model. ", h("a", { href: `#/p/${p.id}/fit` }, "Go to Fit"))) : null,
+    caseSel ? h("section", { class: "panel" }, h("label", { class: "field", style: { maxWidth: "28rem" } }, h("span", {}, "Model / result"), caseSel)) : null,
+    fitNote,
     h("section", { class: "panel" },
       h("h2", {}, "Prediction inputs"),
-      h("p", { class: "muted" }, "For every model input, choose the trained, test, or whole dataset, or generate a profile directly here. Generated profiles replace only that input; the other inputs stay unchanged. Trained/test use the same fit split as Test/Fit. Period-limited inputs use only their actual overlap—disjoint periods show an error instead of filling values from another period."),
+      h("p", { class: "muted" }, `${isMulti ? "For every input used by any case, each case uses only the inputs its model needs. " : ""}Choose a period within the selected data scope or generate a profile for each input. Generated profiles replace only that input. Original merged includes every merged row, including rows removed by project and case filters. Period-limited inputs use only their actual overlap—disjoint periods show an error instead of filling values from another period.`),
       inputs.length ? inputRows : h("p", { class: "muted" }, "This model has no data inputs.")),
     h("section", { class: "panel" },
-      h("div", { class: "row" }, h("label", { class: "field" }, h("span", {}, "Type"), modeSeg), h("label", { class: "field" }, h("span", {}, "Period"), partSeg), horizonField,
+      h("div", { class: "row" }, h("label", { class: "field" }, h("span", {}, "Type"), modeSeg),
+        h("label", { class: "field" }, h("span", {}, "Data scope"), scopeSel),
+        h("label", { class: "field" }, h("span", {}, "Period"), partSeg), horizonField,
         h("span", { class: "spacer" }), dl),
-      explain, sourceNote, metricsBox, chart),
-    h("section", { class: "panel" }, h("h2", {}, "Parameters"),
-      h("table", { class: "data", style: { maxWidth: "32rem" } }, h("tbody", {}, params.map(([k, v]) => h("tr", {}, h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" }, fmt(v.value, 5)))))),
-      h("p", { class: "muted", style: { marginTop: "1rem" } }, "The project export contains your files, the merged data, the model, these parameters and a small Python script that reruns everything without this interface.")));
+      scopeNote, explain, sourceNote, metricsBox, caseMetricsBox, chart),
+    h("section", { class: "panel" }, h("h2", {}, "Parameters"), paramsContent,
+      h("p", { class: "muted", style: { marginTop: "1rem" } }, "The project export contains your files, the merged data, the models, these parameters and a small Python script that reruns everything without this interface.")));
   run();
 }

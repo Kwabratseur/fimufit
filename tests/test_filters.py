@@ -166,20 +166,118 @@ class TestCasesAPI:
         })
         assert r.status_code == 200, r.text
         p = r.json()
-        assert len(p["cases"]) == 2
-        night, day = p["cases"]
-        assert night["filters"] == [{"column": "Psol", "op": "==", "value": 0}]
-        assert day["filters"] == [{"column": "Psol", "op": ">", "value": 50}]
-        assert day["uses"] == [night["id"]]
-        assert "&C1_U" in day["model"]["text"]
-        assert "&C1_C" in day["model"]["text"]
-        assert night["model"]["params"]["U"]["lo"] == 0.005
-        assert night["model"]["params"]["U"]["hi"] == 1.0
-        assert night["model"]["params"]["C"]["value"] == 1000
+        assert len(p["cases"]) == 3
+        night, day_open, day_closed = p["cases"]
+        assert night["filters"] == [
+            {"column": "Psol", "op": "==", "value": 0},
+            {"column": "Blind", "op": "==", "value": 1},
+        ]
+        assert day_open["filters"] == [
+            {"column": "Psol", "op": ">", "value": 50},
+            {"column": "Blind", "op": "==", "value": 0},
+        ]
+        assert day_closed["filters"] == [
+            {"column": "Psol", "op": ">", "value": 50},
+            {"column": "Blind", "op": "==", "value": 1},
+        ]
+        assert day_open["uses"] == day_closed["uses"] == [night["id"]]
+        assert "$U" in night["model"]["text"]
+        for day in (day_open, day_closed):
+            assert "&C1_U" in day["model"]["text"]
+            assert "&C1_C" in day["model"]["text"]
+            assert "$G" in day["model"]["text"]
+        assert night["model"]["params"]["U"]["lo"] == 0.2
+        assert night["model"]["params"]["U"]["hi"] == 1.5
+        assert night["model"]["fixed"]["C"] == 12000
+        assert "Blind" in p["merged"]["columns"]
+        assert p["merged"]["rows"] == 480
+        assert len(p["files"]) == 1
+        assert p["files"][0]["name"] == "synthetic_sun_blinds.csv"
         chain = client.get(f"/api/projects/{p['id']}/cases/chain").json()
-        assert chain["order"].index(night["id"]) < chain["order"].index(day["id"])
+        assert chain["order"].index(night["id"]) < chain["order"].index(day_open["id"])
+        assert chain["order"].index(night["id"]) < chain["order"].index(day_closed["id"])
         assert any(e.get("kind") == "parameter" and e.get("ref") == "&C1_U"
                    for e in chain["edges"])
+
+    def test_case_filter_preserves_full_simulation_grid(self, client, project):
+        from mufit.ui.server import case_fitter, load, merged_df
+        pid = project["id"]
+        case = client.post(f"/api/projects/{pid}/cases", json={
+            "name": "Night", "filters": [{"column": "Psol", "op": "==", "value": 0}],
+        }).json()
+        mf = case_fitter(load(pid), case)
+        original = merged_df(pid)
+        complete = dp.trim_to_complete(original, ["Tenv", "Psol", "Pe"])
+        assert len(mf.DF) == len(complete)
+        assert 0 < int(mf.case_row_mask.sum()) < len(mf.DF)
+        assert mf.case_filter_info["kept"] == int(mf.case_row_mask.sum())
+
+    def test_multi_case_example_fits_night_u_and_day_g(self, client):
+        p = client.post("/api/projects", json={
+            "name": "Blind fitting tour", "example": True, "multi_case": True,
+        }).json()
+        for case, parameter, expected in zip(
+                p["cases"], ("U", "G", "G"), (0.8, 0.65, 0.65)):
+            response = client.post(f"/api/projects/{p['id']}/cases/{case['id']}/fit",
+                                   json={"method": "least_squares", "maxiter": 60, "mode": "free"})
+            assert response.status_code == 200, response.text
+            job = response.json()
+            for _ in range(200):
+                status = client.get(f"/api/jobs/{job['id']}").json()
+                if status["status"] != "running":
+                    break
+                import time
+                time.sleep(0.05)
+            assert status["status"] == "done", status.get("error")
+            assert status["result"]["params"][parameter] == pytest.approx(expected, rel=0.12)
+
+    def test_predict_data_scopes_for_individual_case(self, client):
+        p = client.post("/api/projects", json={"example": True, "multi_case": True}).json()
+        pid, case = p["id"], p["cases"][0]
+        response = client.patch(f"/api/projects/{pid}", json={
+            "filters": [{"column": "Blind", "op": "==", "value": 1}],
+        })
+        assert response.status_code == 200
+        for scope, expected_rows in (("case", 290), ("project", 390), ("original", 480)):
+            r = client.post(f"/api/projects/{pid}/simulate", json={
+                "case": case["id"], "mode": "free", "part": "all", "data_scope": scope,
+            })
+            assert r.status_code == 200, r.text
+            assert len(r.json()["chart"]["x"]) == expected_rows
+            assert r.json()["data_scope"] == scope
+
+    def test_combined_predict_merges_cases_and_reports_coverage(self, client):
+        p = client.post("/api/projects", json={"example": True, "multi_case": True}).json()
+        pid = p["id"]
+        r = client.post(f"/api/projects/{pid}/simulate", json={
+            "multi_case": True, "mode": "free", "part": "all", "data_scope": "original",
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert len(body["simulations"]) == 3
+        assert body["coverage"]["rows"] == 480
+        assert body["coverage"]["covered"] == 480
+        assert sum(v is not None for v in body["chart"]["series"]["Tobj"]) == 480
+        assert any(name.startswith("C1 ·") for name in body["chart"]["series"])
+        strict = client.post(f"/api/projects/{pid}/simulate", json={
+            "multi_case": True, "mode": "free", "part": "all", "data_scope": "original",
+            "input_sources": {"Psol": {"source": "dataset", "part": "train"}},
+        })
+        assert strict.status_code == 200, strict.text
+        assert strict.json()["strict_inputs"] is True
+        assert strict.json()["coverage"]["covered"] < 480
+
+        # An empty case filter must not silently assign those rows to another model.
+        closed = p["cases"][2]
+        client.patch(f"/api/projects/{pid}/cases/{closed['id']}", json={
+            "filters": [{"column": "Psol", "op": ">", "value": 9999}],
+        })
+        r = client.post(f"/api/projects/{pid}/simulate", json={
+            "multi_case": True, "mode": "free", "part": "all", "data_scope": "original",
+        })
+        assert r.status_code == 200, r.text
+        assert r.json()["coverage"]["uncovered"] > 0
+        assert sum(v is not None for v in r.json()["chart"]["series"]["Tobj"]) < 480
 
     def test_multi_case_example_requires_example_data(self, client):
         r = client.post("/api/projects", json={"name": "Invalid", "multi_case": True})
