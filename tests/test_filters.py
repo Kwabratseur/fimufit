@@ -1,6 +1,8 @@
 """Tests for the row filter engine (issue #11) and outlier detection (issue #12),
 plus the cases API (filtered subsets with their own models and parameter inheritance)."""
+import io
 import json
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -214,7 +216,37 @@ class TestCasesAPI:
         assert r.status_code == 200
         body = r.json()
         assert body["filter_info"]["removed"] > 0
+        assert len(body["chart"]["x"]) == body["filter_info"]["kept"]
         assert "metrics" in body and "chart" in body
+
+    def test_project_filters_propagate_to_project_and_case_simulation(self, client, project):
+        from mufit.ui.server import merged_df
+        pid = project["id"]
+        original = merged_df(pid)
+        response = client.patch(f"/api/projects/{pid}", json={
+            "filters": [{"column": "Psol", "op": "==", "value": 0}],
+        })
+        assert response.status_code == 200
+        case = client.post(f"/api/projects/{pid}/cases", json={
+            "name": "Night without heating",
+            "filters": [{"column": "Pe", "op": "==", "value": 0}],
+        }).json()
+        simulated = client.post(f"/api/projects/{pid}/cases/{case['id']}/simulate", json={
+            "mode": "free", "extra": ["Psol", "Pe"],
+        })
+        assert simulated.status_code == 200, simulated.json()
+        body = simulated.json()
+        assert all(v in (0, None) for v in body["chart"]["series"]["Psol"])
+        assert all(v in (0, None) for v in body["chart"]["series"]["Pe"])
+        assert body["filter_info"]["project"]["removed"] > 0
+        assert body["filter_info"]["case"]["kept"] <= body["filter_info"]["project"]["kept"]
+        assert body["filter_info"]["kept"] < len(original)
+
+        project_sim = client.post(f"/api/projects/{pid}/simulate", json={
+            "mode": "free", "extra": ["Psol"],
+        })
+        assert project_sim.status_code == 200, project_sim.json()
+        assert all(v in (0, None) for v in project_sim.json()["chart"]["series"]["Psol"])
 
     def test_case_fit_and_parameter_inheritance(self, client, project):
         """Fit case A, then case B inherits A's parameters as fixed constants."""
@@ -267,6 +299,128 @@ class TestCasesAPI:
         order = chain["order"]
         assert order.index(a["id"]) < order.index(b["id"]) < order.index(c["id"])
 
+    def test_case_model_check_is_scoped_to_case(self, client, project):
+        pid = project["id"]
+        original = project["model"]["text"]
+        case = client.post(f"/api/projects/{pid}/cases", json={"name": "Independent"}).json()
+        text = "Tobj = Tobj + 1"
+        r = client.post(f"/api/projects/{pid}/cases/{case['id']}/model/check", json={"text": text})
+        assert r.status_code == 200
+        assert client.get(f"/api/projects/{pid}/cases/{case['id']}").json()["model"]["text"] == text
+        assert client.get(f"/api/projects/{pid}").json()["model"]["text"] == original
+
+    def test_case_model_check_preserves_fit_flags(self, client, project):
+        pid = project["id"]
+        case = client.post(f"/api/projects/{pid}/cases", json={
+            "name": "Fixed solar", "model": {"params": {
+                "gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": False},
+            }},
+        }).json()
+        r = client.post(f"/api/projects/{pid}/cases/{case['id']}/model/check",
+                        json={"text": case["model"]["text"]})
+        assert r.status_code == 200
+        updated = client.get(f"/api/projects/{pid}/cases/{case['id']}").json()
+        assert updated["model"]["params"]["gsol"]["fit"] is False
+
+    def test_case_qualified_reference_resolves_and_chains(self, client, project):
+        pid = project["id"]
+        a = client.post(f"/api/projects/{pid}/cases", json={"name": "A"}).json()
+        client.patch(f"/api/projects/{pid}/cases/{a['id']}", json={"model": {"params": {
+            "U": {"value": 0.1, "lo": 0.005, "hi": 1.0, "fit": True},
+        }}})
+        b = client.post(f"/api/projects/{pid}/cases", json={
+            "name": "B",
+            "model": {"text": "Qtr = (Tenv - Tobj) * 0.001 / &C1_U\nTobj = Tobj + Qtr * dt / 1000",
+                      "target": "Tobj"},
+        }).json()
+        chain = client.get(f"/api/projects/{pid}/cases/chain").json()
+        assert any(e.get("kind") == "parameter" and e.get("ref") == "&C1_U" for e in chain["edges"])
+        assert chain["order"].index(a["id"]) < chain["order"].index(b["id"])
+        r = client.post(f"/api/projects/{pid}/cases/{b['id']}/simulate", json={"mode": "free"})
+        assert r.status_code == 200, r.json()
+        assert r.json()["case_refs"][0]["ref"] == "&C1_U"
+        assert r.json()["case_refs"][0]["parameter"] == "U"
+
+    def test_simulate_with_per_input_generated_profile(self, client, project):
+        pid = project["id"]
+        spec = {"start": project["merged"]["start"], "interval": project["merged"]["interval"],
+                "length": project["merged"]["rows"],
+                "columns": [{"name": "Psol", "kind": "constant", "value": 0, "noise": 0}],
+                "simulate": {"enabled": False}}
+        r = client.post(f"/api/projects/{pid}/simulate", json={
+            "mode": "free", "extra": ["Psol"],
+            "input_sources": {"Psol": {"source": "generate", "spec": spec}},
+        })
+        assert r.status_code == 200, r.json()
+        values = r.json()["chart"]["series"]["Psol"]
+        assert all(v in (0, None) for v in values)
+        r = client.post(f"/api/projects/{pid}/simulate", json={
+            "mode": "free", "input_sources": {"Psol": {"source": "dataset", "part": "test"}},
+        })
+        assert r.status_code == 200, r.json()
+
+    def test_dataset_period_selection_does_not_fill_outside_period(self, client, project):
+        from mufit.ui.server import load, prediction_frame, merged_df
+        pid = project["id"]
+        p = load(pid)
+        frame = prediction_frame(p, {"input_sources": {"Psol": {"source": "dataset", "part": "train"}}})
+        original = merged_df(pid)
+        split = max(2, min(len(frame) - 2, int(round(len(frame) * float(p.get("split") or 0.7)))))
+        assert frame.attrs["strict_inputs"] is True
+        assert frame["Psol"].iloc[split:].isna().all()
+        assert frame["Psol"].iloc[:split].equals(original["Psol"].iloc[:split])
+
+    def test_prediction_periods_use_only_the_common_overlap(self, client, project):
+        from mufit.ui.server import merged_df
+        pid = project["id"]
+        original = merged_df(pid)
+        split = max(2, min(len(original) - 2, int(round(len(original) * float(project.get("split") or 0.7)))))
+        trained = client.post(f"/api/projects/{pid}/simulate", json={
+            "mode": "free", "part": "train",
+            "input_sources": {"Psol": {"source": "dataset", "part": "train"}},
+        })
+        assert trained.status_code == 200, trained.json()
+        body = trained.json()
+        assert body["strict_inputs"] is True
+        assert body["split_time"] is None
+        assert pd.Timestamp(body["chart"]["x"][-1]) <= original.index[split - 1]
+        assert len(body["chart"]["x"]) < len(original)
+
+        incompatible = client.post(f"/api/projects/{pid}/simulate", json={
+            "mode": "free", "part": "test",
+            "input_sources": {"Psol": {"source": "dataset", "part": "train"}},
+        })
+        assert incompatible.status_code == 400
+        assert "overlapping" in incompatible.json()["detail"].lower()
+
+        disjoint = client.post(f"/api/projects/{pid}/simulate", json={
+            "mode": "free", "part": "all",
+            "input_sources": {
+                "Psol": {"source": "dataset", "part": "train"},
+                "Pe": {"source": "dataset", "part": "test"},
+            },
+        })
+        assert disjoint.status_code == 400
+        assert "overlapping" in disjoint.json()["detail"].lower()
+
+    def test_generated_predict_profile_is_not_extrapolated(self, client, project):
+        from mufit.ui.server import merged_df, prediction_frame
+        pid = project["id"]
+        p = client.get(f"/api/projects/{pid}").json()
+        original = merged_df(pid)
+        start = original.index[100]
+        spec = {"start": start, "interval": original.attrs["interval"], "length": 8,
+                "columns": [{"name": "Psol", "kind": "constant", "value": 0, "noise": 0}],
+                "simulate": {"enabled": False}}
+        frame = prediction_frame(p, {"part": "all", "input_sources": {
+            "Psol": {"source": "generate", "spec": spec}},
+        })
+        assert frame["Psol"].iloc[:100].isna().all()
+        assert frame["Psol"].iloc[108:].isna().all()
+        assert frame["Psol"].iloc[100:108].notna().all()
+        assert frame.attrs["strict_inputs"] is True
+        assert frame.attrs["common_mask"].sum() == 8
+
     def test_deleting_case_removes_references(self, client, project):
         pid = project["id"]
         a = client.post(f"/api/projects/{pid}/cases", json={"name": "A"}).json()
@@ -281,14 +435,76 @@ class TestCasesAPI:
             "name": "Impossible",
             "filters": [{"column": "Pe", "op": ">", "value": 9999}],  # Pe has no NaN: matches 0 rows
         }).json()
-        # Simulate still runs (on the full time grid) but reports the filter info
+        # An empty independent case dataset is rejected for simulation and fitting.
         r = client.post(f"/api/projects/{pid}/cases/{case['id']}/simulate", json={})
-        assert r.status_code == 200
-        assert r.json()["filter_info"]["kept"] == 0
-        # Fit refuses: not enough matching rows to fit on
+        assert r.status_code == 400
+        assert "too little data" in r.json()["detail"].lower()
         r = client.post(f"/api/projects/{pid}/cases/{case['id']}/fit", json={"method": "least_squares"})
         assert r.status_code == 400
         assert "too little data" in r.json()["detail"].lower()
+
+    def test_case_cycle_is_rejected(self, client, project):
+        pid = project["id"]
+        a = client.post(f"/api/projects/{pid}/cases", json={"name": "A"}).json()
+        b = client.post(f"/api/projects/{pid}/cases", json={"name": "B", "uses": [a["id"]]}).json()
+        r = client.patch(f"/api/projects/{pid}/cases/{a['id']}", json={"uses": [b["id"]]})
+        assert r.status_code == 400
+        assert "cycle" in r.json()["detail"].lower()
+        assert client.get(f"/api/projects/{pid}/cases/{a['id']}").json()["uses"] == []
+
+    def test_export_import_preserves_cases(self, client, project):
+        pid = project["id"]
+        a = client.post(f"/api/projects/{pid}/cases", json={"name": "A"}).json()
+        client.post(f"/api/projects/{pid}/cases", json={"name": "B", "uses": [a["id"]]})
+        exported = client.get(f"/api/projects/{pid}/export")
+        assert exported.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(exported.content)) as z:
+            assert "cases/case_1.json" in z.namelist()
+            assert "cases/case_2.txt" in z.namelist()
+            script = z.read("run_with_python.py").decode()
+            assert "def ordered_cases" in script
+            assert "case_refs" in script
+            assert "reset_every=reset_every" in script
+            assert "apply_filters(data, project.get(\"filters\")" in script
+        imported = client.post("/api/import", files={
+            "file": ("demo.fimufit.zip", exported.content, "application/zip"),
+        })
+        assert imported.status_code == 200, imported.json()
+        body = imported.json()
+        assert len(body["cases"]) == 2
+        assert body["cases"][1]["uses"] == [a["id"]]
+
+    def test_deleting_case_remaps_later_references(self, client, project):
+        pid = project["id"]
+        a = client.post(f"/api/projects/{pid}/cases", json={"name": "A"}).json()
+        client.post(f"/api/projects/{pid}/cases", json={"name": "B"})
+        c = client.post(f"/api/projects/{pid}/cases", json={
+            "name": "C", "model": {"text": "y = x + &C2_U"},
+        }).json()
+        d = client.post(f"/api/projects/{pid}/cases", json={
+            "name": "D", "model": {"text": "y = x + &C1_U"},
+        }).json()
+        # D directly references A, so A cannot be deleted yet.
+        assert client.delete(f"/api/projects/{pid}/cases/{a['id']}").status_code == 400
+        assert client.delete(f"/api/projects/{pid}/cases/{d['id']}").status_code == 200
+        # With D gone, deleting A remaps C's reference from case 2 to case 1.
+        assert client.delete(f"/api/projects/{pid}/cases/{a['id']}").status_code == 200
+        assert "&C1_U" in client.get(f"/api/projects/{pid}/cases/{c['id']}").json()["model"]["text"]
+
+    def test_editing_dependency_marks_dependents_stale(self, client, project):
+        from mufit.ui.server import load, save
+        pid = project["id"]
+        a = client.post(f"/api/projects/{pid}/cases", json={"name": "A"}).json()
+        b = client.post(f"/api/projects/{pid}/cases", json={"name": "B", "uses": [a["id"]]}).json()
+        p = load(pid)
+        for case in p["cases"]:
+            case["fit"] = {"params": {"U": 0.1}, "finished": 1}
+        save(p)
+        changed = p["cases"][0]["model"]["text"] + "\n# definition changed"
+        r = client.post(f"/api/projects/{pid}/cases/{a['id']}/model/check", json={"text": changed})
+        assert r.status_code == 200
+        assert client.get(f"/api/projects/{pid}/cases/{a['id']}").json()["fit"]["stale"] is True
+        assert client.get(f"/api/projects/{pid}/cases/{b['id']}").json()["fit"]["stale"] is True
 
     def test_unknown_case_404(self, client, project):
         pid = project["id"]

@@ -71,9 +71,10 @@ assert clean["Tenv"].max() < 100, "spikes should be gone"
 #
 # We use the thermal state-space model with one-step-ahead fitting
 # (reset_every=1): each prediction starts from the measured state, so
-# filtering which rows count toward the score is well-behaved. The row_mask
-# mechanism runs the simulation on the full time grid and only counts
-# matching rows toward the score — this is what the cases API does.
+# filtering which rows count toward the score is well-behaved. This standalone
+# example demonstrates the lower-level full-grid row_mask API. The web cases
+# API instead uses independent filtered datasets and defaults to one-step-ahead
+# fitting so it does not integrate across filter gaps.
 # ---------------------------------------------------------------------------
 print("\n=== Cases with filters and parameter inheritance (issue #11) ===")
 

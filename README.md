@@ -24,9 +24,9 @@ New here? Click **Try it with example data** on the start page.
 To share on your network: `fimufit-ui --host 0.0.0.0` with `FIMUFIT_PASSWORD` set (the browser then asks
 for a password; any user name works). The Docker setup does this already.
 
-## The five steps
+## The six steps
 
-1. **Data** — drop CSV files in. Separator, decimal comma, junk lines above the header, encoding and the
+1. **Data** — drop CSV files in. Raw outlier removal is configured at the top for each dataset column; project filters and per-case filters then apply in that order. Separator, decimal comma, junk lines above the header, encoding and the
    time column are detected; Home Assistant history exports (one row per change) are turned into columns;
    KNMI `YYYYMMDD` + `HH` files are understood. Drag columns between rows to decide which file column feeds
    which dataset column, rename rows to the names your model uses, click a column to convert units
@@ -47,14 +47,17 @@ for a password; any user name works). The Docker setup does this already.
    each case is a named filter set with its own copy of the model. Fit the simple cases first (e.g. heat
    loss at night), then let later cases inherit those fitted parameters as fixed values (e.g. solar gain
    during the day). The chain view shows the fit order top to bottom with each case's results beside it.
-2. **Model** — one equation per line, with a live dependency diagram and checks against your data.
-3. **Test** — run with starting guesses, drag sliders to see what each parameter does, choose how much
+2. **Model** — each case has its own annotated equation editor, stacked vertically with a live dependency diagram. The integrated flowchart shows fit order and actual inheritance/`&C` edges above the equation diagrams. Use `&C2_name` to reference a parameter or constant from case 2 (case number, underscore, then the variable/constant name).
+3. **Test** — run each case with its own starting guesses, graphs, and results; drag sliders to see what each parameter does, choose how much
    data is kept aside for testing.
-4. **Fit** — global search (differential evolution), least squares, Nelder–Mead, Powell, L-BFGS-B, the
+4. **Fit** — one vertical fit interface per case, with linked parameters highlighted; use global search (differential evolution), least squares, Nelder–Mead, Powell, L-BFGS-B, the
    original mufit Evolver or a grid search, with live progress, a stop button, a warning when a parameter
-   ends at the edge of its range, and a sensitivity curve per parameter.
-5. **Predict** — free-running simulation or *n*-steps-ahead forecasts on the test period, with error
-   figures; download the results, or export the whole project as a zip that includes a Python script.
+   ends at the edge of its range, and a sensitivity curve per parameter. Filtered cases default to one-step-ahead
+   fitting to avoid integrating across filter gaps; free simulation remains available. **Run all cases** supports
+   chronological (one active case) and parallel dependency-aware execution, with the same fit-mode choice;
+   dependents wait for fresh dependencies.
+5. **Results** — all cases, parameters, intermediate simulations, and input data in one interactive chart; click legend entries to toggle traces.
+6. **Predict** — choose a case and, for every model input, use the trained/test/whole dataset or generate a profile directly on the page. Period-limited inputs are strict: only the overlap of the requested output period and all input coverage is simulated, disjoint periods give an error, and generated profiles are not extrapolated. Free-running simulation or *n*-steps-ahead forecasts are available, with error figures. Export includes a case-aware Python script that reruns the complete chain and writes per-case CSV results.
 
 ## Writing a model
 

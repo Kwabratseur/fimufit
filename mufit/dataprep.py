@@ -383,6 +383,11 @@ def merge(frames, mcfg=None):
         r = getattr(s.resample(rule), agg if agg in AGGS else "mean")()
         if agg == "sum":
             r = r.where(s.resample(rule).count() > 0)
+        outlier = cfg.get("outliers")
+        if outlier and outlier.get("method"):
+            method = outlier["method"]
+            threshold = float(outlier.get("threshold") or (1.5 if method == "outlier_iqr" else 3.0))
+            r = r.mask(outlier_mask(r, method, threshold))
         cols[name] = r
     df = pd.DataFrame(cols)
     if df.empty:

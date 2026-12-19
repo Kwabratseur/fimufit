@@ -136,36 +136,77 @@ def case_entry(p, cid):
     raise HTTPException(404, "Unknown case")
 
 
+def project_filtered_df(p, df=None):
+    """Apply the project-level filters to the merged dataset."""
+    df = merged_df(p["id"]) if df is None else df
+    return dp.apply_filters(df, p.get("filters") or [])
+
+
 def filtered_merged_df(pid, filters):
-    """The merged dataset with row filters applied."""
-    df = merged_df(pid)
-    if not filters:
-        return df, {"kept": len(df), "removed": 0, "per_filter": []}
-    return dp.apply_filters(df, filters)
+    """Merged data after project filters and then the supplied case filters."""
+    p = load(pid)
+    original = merged_df(pid)
+    projected, project_info = project_filtered_df(p, original)
+    filtered, case_info = dp.apply_filters(projected, filters)
+    info = {"kept": len(filtered), "removed": len(original) - len(filtered),
+            "per_filter": project_info["per_filter"] + case_info["per_filter"],
+            "project": project_info, "case": case_info}
+    return filtered, info
 
 
-def case_fitter(p, case, extra_constants=None):
-    """MultiFitter for one case. The simulation runs on the FULL merged dataset (preserving
-    time continuity for state-space models); the case's filters produce a row_mask so only
-    matching rows count toward the fit score. Fitted parameters from cases in "uses" are
-    loaded as fixed constants (parameter inheritance)."""
-    df = merged_df(p["id"])
+def case_fitter(p, case, extra_constants=None, df_override=None, filters_applied=False,
+                filter_info=None, original_rows=None):
+    """MultiFitter for one case using only the rows that match its filters.
+
+    Each case therefore has an independent dataset for simulation and fitting.
+    Fitted parameters from cases in ``uses`` are loaded as fixed constants.
+    ``filters_applied`` is used by Predict, which filters first so its train/test
+    split is based on the case's own rows and then applies a strict source mask.
+    """
+    df = df_override if df_override is not None else merged_df(p["id"])
     filters = case.get("filters", [])
-    mask = dp.filter_mask(df, filters)
-    finfo = {"kept": int(mask.sum()), "removed": int((~mask).sum()), "per_filter": []}
+    if filters_applied:
+        filtered = df
+        filter_info = dict(filter_info or {"kept": len(df), "removed": 0, "per_filter": []})
+        original_rows = len(df) if original_rows is None else original_rows
+    else:
+        original_rows = len(df)
+        projected, project_info = project_filtered_df(p, df)
+        filtered, case_info = dp.apply_filters(projected, filters)
+        filter_info = {"kept": len(filtered), "removed": original_rows - len(filtered),
+                       "per_filter": project_info["per_filter"] + case_info["per_filter"],
+                       "project": project_info, "case": case_info}
     inherited = {}
     for used_id in case.get("uses", []):
         used = case_entry(p, used_id)
-        if used.get("fit") and used["fit"].get("params"):
-            inherited.update(used["fit"]["params"])
+        if used.get("fit") and not used["fit"].get("stale"):
+            # Carry values through multiple inheritance levels; local fitted
+            # values on the immediate source take precedence over its inherited ones.
+            inherited.update(used["fit"].get("inherited") or {})
+            inherited.update(used["fit"].get("params") or {})
     if extra_constants:
         inherited.update(extra_constants)
-    mf = build_fitter(p, model_override=case["model"])
+    mf = build_fitter(p, model_override=case["model"], df_override=filtered)
     if inherited:
         mf.loadConstants(inherited)
-    mf.case_filter_info = finfo
+    if filters_applied:
+        project_info = filter_info.get("project") or {}
+        case_info = filter_info.get("case") or {}
+        project_removed = project_info.get("removed", 0)
+        case_removed = case_info.get("removed", 0)
+        filter_info["project_filter_removed"] = project_removed
+        filter_info["case_filter_removed"] = case_removed
+        filter_info["prediction_removed"] = (
+            max(0, original_rows - project_removed - case_removed - len(df))
+            + max(0, len(df) - len(mf.DF))
+        )
+    filter_info["kept"] = len(mf.DF)
+    filter_info["removed"] = max(0, original_rows - len(mf.DF))
+    mf.case_filter_info = filter_info
     mf.case_inherited = inherited
-    mf.case_row_mask = mask
+    # The case data is already filtered; an all-true mask keeps the existing
+    # simulation/fit APIs compatible without masking out other cases' rows.
+    mf.case_row_mask = np.ones(len(mf.DF), dtype=bool)
     return mf
 
 
@@ -246,7 +287,8 @@ def model_summary(p, df=None):
     params = {}
     for name in info["fit"]:
         old = m["params"].get(name, {})
-        params[name] = {"value": old.get("value", 1.0), "lo": old.get("lo"), "hi": old.get("hi"), "fit": True}
+        params[name] = {"value": old.get("value", 1.0), "lo": old.get("lo"), "hi": old.get("hi"),
+                        "fit": old.get("fit", True)}
     fixed = {name: m["fixed"].get(name, 1.0) for name in info["fixed"]}
     target = m.get("target") if m.get("target") in targets else (
         info["states"][0] if info["states"] and info["states"][0] in targets else (targets[0] if targets else None))
@@ -261,8 +303,249 @@ def model_summary(p, df=None):
             warnings.append(f"Give {name} a lower and upper bound before fitting.")
             break
     return {"info": {k: v for k, v in info.items() if k != "edges"}, "edges": info["edges"], "missing": missing,
+            "case_refs": info.get("case_refs", []),
             "targets": targets, "target": target, "params": params, "fixed": fixed,
             "no_initial": no_initial, "warnings": warnings, "columns": cols}
+
+
+_CASE_REF_RE = re.compile(r"^&C(\d+)_([A-Za-z_][A-Za-z0-9_]*)$")
+_CASE_REF_SUB = re.compile(r"&C(\d+)_([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def case_number(p, cid):
+    """Return the user-facing 1-based case number, or None for an unknown case."""
+    for number, case in enumerate(p.get("cases", []), start=1):
+        if case["id"] == cid:
+            return number
+    return None
+
+
+def case_dependency_ids(p, cid):
+    """Return case IDs that must be fitted before ``cid``."""
+    case = case_entry(p, cid)
+    deps = set(case.get("uses") or [])
+    try:
+        _, _, info = compile_model(case["model"]["text"])
+    except ModelError:
+        info = {}
+    cases = p.get("cases", [])
+    for ref in info.get("case_refs", []):
+        match = _CASE_REF_RE.fullmatch(ref)
+        if match:
+            number = int(match.group(1))
+            if 1 <= number <= len(cases):
+                deps.add(cases[number - 1]["id"])
+    deps.discard(cid)
+    return deps
+
+
+def validate_case_graph(p):
+    """Reject circular case dependencies instead of silently guessing an order."""
+    graph = {c["id"]: case_dependency_ids(p, c["id"]) for c in p.get("cases", [])}
+    visiting, visited = set(), set()
+
+    def visit(node):
+        if node in visiting:
+            return True
+        if node in visited:
+            return False
+        visiting.add(node)
+        for dep in graph.get(node, ()):
+            if dep in graph and visit(dep):
+                return True
+        visiting.remove(node)
+        visited.add(node)
+        return False
+
+    if any(visit(node) for node in graph):
+        raise HTTPException(400, "Case dependencies contain a cycle. Remove the circular reference first.")
+
+
+def validate_case_fit_dependencies(p, cid):
+    """Require every dependency to have a fresh fit before fitting this case."""
+    validate_case_graph(p)
+    for dep in sorted(case_dependency_ids(p, cid)):
+        source = case_entry(p, dep)
+        fit = source.get("fit") or {}
+        if not fit or fit.get("stale"):
+            raise HTTPException(400, f"Fit dependency '{source['name']}' first, or run the cases in dependency order.")
+
+
+def mark_dependents_stale(p, fitted_cid):
+    """Mark direct and transitive dependents of a refit case as stale."""
+    stale, frontier = set(), {fitted_cid}
+    while frontier:
+        next_frontier = set()
+        for case in p.get("cases", []):
+            if case["id"] in stale or case["id"] in frontier:
+                continue
+            if case_dependency_ids(p, case["id"]) & frontier:
+                stale.add(case["id"])
+                next_frontier.add(case["id"])
+        frontier = next_frontier
+    for case in p.get("cases", []):
+        if case["id"] in stale and case.get("fit"):
+            case["fit"]["stale"] = True
+            case["fit"]["stale_reason"] = f"Dependency '{case_entry(p, fitted_cid)['name']}' was refit"
+    return stale
+
+
+def invalidate_case_fit(p, cid):
+    """Invalidate a case result and its dependents after a definition change."""
+    case = case_entry(p, cid)
+    if case.get("fit"):
+        case["fit"]["stale"] = True
+        case["fit"]["stale_reason"] = "Case definition changed"
+    mark_dependents_stale(p, cid)
+
+
+def _case_param_value(case, param):
+    """Get a parameter from a case fit, or its current starting/fixed value."""
+    fit = case.get("fit") or {}
+    fitted = {} if fit.get("stale") else (fit.get("params") or {})
+    if param in fitted:
+        return fitted[param], True
+    inherited = {} if fit.get("stale") else (fit.get("inherited") or {})
+    if param in inherited:
+        return inherited[param], True
+    model = case.get("model") or {}
+    pr = (model.get("params") or {}).get(param)
+    if pr is not None:
+        return pr.get("value", 1.0), False
+    if param in (model.get("fixed") or {}):
+        return model["fixed"][param], False
+    return None, False
+
+
+def resolve_case_refs(p, refs):
+    """Resolve &C2_name references to values and dependency metadata.
+
+    Case numbers are 1-based positions in the project's case list.  A fitted
+    value wins; before fitting, the source case's starting/fixed value is used
+    so the model can still be tested interactively.
+    """
+    values, deps = {}, []
+    cases = p.get("cases", [])
+    for ref in refs or []:
+        match = _CASE_REF_RE.fullmatch(ref)
+        if not match:
+            raise HTTPException(400, f"Invalid case reference '{ref}'. Use &C2_name.")
+        number, param = int(match.group(1)), match.group(2)
+        if number < 1 or number > len(cases):
+            raise HTTPException(400, f"Case reference '{ref}' points to a case that does not exist.")
+        source = cases[number - 1]
+        value, fitted = _case_param_value(source, param)
+        if value is None:
+            raise HTTPException(400, f"Case '{source['name']}' has no parameter or constant '{param}'.")
+        values[ref] = float(value)
+        deps.append({"ref": ref, "case": source["id"], "case_number": number,
+                     "parameter": param, "fitted": bool(fitted)})
+    return values, deps
+
+
+def prediction_frame(p, body, base_df=None):
+    """Build a simulation frame with strict per-input source periods.
+
+    A dataset period is a coverage mask, not a request to extend the last value
+    with ``ffill``/``bfill``.  The returned frame keeps its full time axis and
+    carries ``common_mask`` for the intersection of the requested output period
+    and every selected input's coverage; ``build_fitter`` applies that mask before
+    simulation.  Thus a trained input cannot silently turn a test-period
+    prediction into a training prediction; disjoint periods are reported instead.
+
+    ``base_df`` may already be case-filtered.  This makes the train/test split
+    for a case use that case's rows rather than the project's unfiltered rows.
+    """
+    if base_df is None:
+        base_df, _ = project_filtered_df(p)
+    df = base_df.copy()
+    sources = body.get("input_sources") or {}
+    if not sources:
+        return df
+    if any(not isinstance(source, dict) for source in sources.values()):
+        raise HTTPException(400, "Each input source must be an object.")
+    if len(df) < 4:
+        raise HTTPException(400, "Not enough rows to select prediction periods.")
+    requested_part = body.get("part", "all")
+    if requested_part not in ("all", "train", "test"):
+        raise HTTPException(400, f"Unknown prediction period '{requested_part}'.")
+    split = max(2, min(len(df) - 2, int(round(len(df) * float(p.get("split") or 0.7)))))
+    output_mask = np.ones(len(df), dtype=bool)
+    if requested_part == "train":
+        output_mask[split:] = False
+    elif requested_part == "test":
+        output_mask[:split - 1] = False
+
+    # Whole-dataset sources need the existing simulation path.  Restrict the
+    # frame only when at least one source is actually period-limited/generated.
+    limited = any(source.get("source", "dataset") != "dataset" or source.get("part", "all") != "all"
+                  for source in sources.values())
+    if not limited:
+        return df
+
+    coverage = output_mask.copy()
+    labels = {"output": requested_part}
+    for col, source in sources.items():
+        if col not in df.columns:
+            raise HTTPException(400, f"Unknown model input '{col}'.")
+        kind = source.get("source", "dataset")
+        if kind == "dataset":
+            part = source.get("part", "all")
+            if part not in ("all", "train", "test"):
+                raise HTTPException(400, f"Unknown dataset period '{part}'.")
+            selected = np.ones(len(df), dtype=bool)
+            if part == "train":
+                selected[split:] = False
+            elif part == "test":
+                selected[:split - 1] = False
+            if part != "all":
+                # Mask first; never fill values from outside this source period.
+                df[col] = df[col].where(selected)
+            coverage &= selected
+            labels[col] = part
+        elif kind == "generate":
+            spec = source.get("spec") or {}
+            spec = {"start": str(df.index[0]), "interval": df.attrs.get("interval") or 60,
+                    "length": len(df), "columns": [], **spec}
+            try:
+                generated = pg.generate(spec)
+            except Exception as exc:
+                raise HTTPException(400, f"Could not generate '{col}': {exc}")
+            if generated.empty or not len(generated.columns):
+                raise HTTPException(400, f"The generated profile for '{col}' is empty.")
+            series = generated[col] if col in generated.columns else generated.iloc[:, 0]
+            aligned = generated.index.union(df.index)
+            # Do not ffill here: alignment is only to place the profile on the
+            # dataset time axis.  build_fitter may fill gaps inside the final
+            # common range, never outside the profile's actual time range.
+            series = series.reindex(aligned).sort_index().reindex(df.index)
+            in_range = np.asarray((df.index >= generated.index.min()) &
+                                  (df.index <= generated.index.max()), dtype=bool)
+            series = series.where(in_range)
+            if not in_range.any() or not series.notna().any():
+                raise HTTPException(400, f"The generated profile for '{col}' does not overlap the dataset.")
+            df[col] = series.to_numpy()
+            coverage &= in_range
+            labels[col] = "generated"
+        else:
+            raise HTTPException(400, f"Unknown input source '{kind}'.")
+
+    common = coverage & output_mask
+    if not common.any():
+        detail = ", ".join(f"{k}={v}" for k, v in labels.items())
+        raise HTTPException(400, f"No overlapping rows for {detail}. Choose compatible trained/test/whole periods "
+                                 "or a generated profile covering the requested period.")
+    if common.sum() < 3:
+        raise HTTPException(400, "The selected input periods leave fewer than three overlapping rows.")
+    # Keep the full time axis for callers of prediction_frame (and for the
+    # existing masked-value contract).  build_fitter applies common_mask before
+    # simulation, so no row outside the intersection is ever evaluated.
+    df.attrs["strict_inputs"] = True
+    df.attrs["prediction_restricted"] = True
+    df.attrs["requested_part"] = requested_part
+    df.attrs["input_periods"] = labels
+    df.attrs["common_mask"] = common
+    return df
 
 
 def build_fitter(p, params=None, model_override=None, df_override=None):
@@ -271,7 +554,15 @@ def build_fitter(p, params=None, model_override=None, df_override=None):
     model_override  use this model dict instead of p["model"] (for cases)
     df_override     use this DataFrame instead of the merged data (for filtered cases)
     """
-    df = df_override if df_override is not None else merged_df(p["id"])
+    if df_override is None:
+        df, _ = project_filtered_df(p)
+    else:
+        df = df_override
+    attrs = dict(df.attrs)
+    common_mask = attrs.pop("common_mask", None)
+    if common_mask is not None:
+        df = df.loc[np.asarray(common_mask, dtype=bool)].copy()
+        df.attrs.update(attrs)
     m = model_override if model_override is not None else p["model"]
     s = model_summary({**p, "model": m}, df)
     if s["missing"]:
@@ -283,17 +574,27 @@ def build_fitter(p, params=None, model_override=None, df_override=None):
     data = dp.trim_to_complete(df, need) if need else df
     data = data.copy()
     if need:
+        # common_mask has already removed every row outside the common source
+        # period.  Filling here is therefore safe: it can only fill gaps
+        # inside that range and can never extend a trained/test/generated input
+        # into another period.
         data[need] = data[need].ffill().bfill()
     if len(data) < 3:
         raise HTTPException(400, "Too little data where all model inputs are available.")
     mf.dt = float(df.attrs.get("interval") or (p.get("merged") or {}).get("interval") or 60)
     mf.loadData(data.reset_index(drop=True))
     mf.time_index = data.index
+    mf.strict_inputs = bool(df.attrs.get("strict_inputs"))
+    mf.requested_part = df.attrs.get("requested_part")
+    mf.input_periods = df.attrs.get("input_periods", {})
     consts = {k: v["value"] for k, v in s["params"].items()}
     consts.update(s["fixed"])
+    resolved_refs, case_refs = resolve_case_refs(p, s.get("case_refs", []))
+    consts.update(resolved_refs)
     if params:
         consts.update(params)
     mf.loadConstants(consts)
+    mf.case_refs = case_refs
     init = {k: v for k, v in (m.get("initial") or {}).items() if v is not None}
     if init:
         mf.loadPredictors(init)
@@ -304,12 +605,15 @@ def build_fitter(p, params=None, model_override=None, df_override=None):
     return mf
 
 
-def sim_payload(mf, mode="free", horizon=1, part="all", params=None, extra=None):
+def sim_payload(mf, mode="free", horizon=1, part="all", params=None, extra=None, row_mask=None, filter_rows=False,
+                include_split=True):
     n = len(mf.DF)
     start, stop = {"train": (0, mf.split_row), "test": (mf.split_row - 1, n)}.get(part, (0, n))
     reset = None if mode == "free" else max(1, int(horizon))
     outs = list(mf.lambdaDict)
-    r = mf.run(params=params, start=start, stop=stop, err=mf.target, reset_every=reset, outputs=outs)
+    mask = None if row_mask is None else np.asarray(row_mask, dtype=bool)[start:stop]
+    r = mf.run(params=params, start=start, stop=stop, err=mf.target, reset_every=reset, outputs=outs,
+               row_mask=mask)
     tidx = mf.time_index[start:stop]
     frame = pd.DataFrame({k: r[k] for k in outs}, index=tidx)
     frame["__measured"] = r["measured"]
@@ -317,19 +621,30 @@ def sim_payload(mf, mode="free", horizon=1, part="all", params=None, extra=None)
     cols = [mf.target, "__measured", "__residual"] + [o for o in outs if o != mf.target] + (extra or [])
     for e in extra or []:
         frame[e] = mf.DF[e].to_numpy()[start:stop]
+    measured = r["measured"].copy()
+    predicted = r[mf.target].copy()
+    if mask is not None:
+        measured[~mask] = np.nan
+        predicted[~mask] = np.nan
+    if filter_rows and mask is not None:
+        frame = frame.iloc[np.flatnonzero(mask)]
     payload = series_payload(frame, cols)
-    m_all = metrics(r["measured"][1:], r[mf.target][1:])
+    m_all = metrics(measured[1:], predicted[1:])
     out = {"chart": payload, "metrics": m_all, "ok": r["ok"], "target": mf.target, "start": start, "stop": stop,
-           "split_time": str(mf.time_index[mf.split_row - 1]), "outputs": outs}
-    if part == "all":
-        out["metrics_train"] = metrics(r["measured"][1:mf.split_row], r[mf.target][1:mf.split_row])
-        out["metrics_test"] = metrics(r["measured"][mf.split_row:], r[mf.target][mf.split_row:])
+           "split_time": str(mf.time_index[mf.split_row - 1]) if include_split else None, "outputs": outs,
+           "strict_inputs": bool(getattr(mf, "strict_inputs", False)),
+           "requested_part": getattr(mf, "requested_part", None),
+           "input_periods": getattr(mf, "input_periods", {})}
+    if part == "all" and include_split:
+        out["metrics_train"] = metrics(measured[1:mf.split_row], predicted[1:mf.split_row])
+        out["metrics_test"] = metrics(measured[mf.split_row:], predicted[mf.split_row:])
     return out
 
 
 # ---------------------------------------------------------------------- jobs
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+PROJECT_WRITE_LOCK = threading.Lock()
 
 
 def start_fit(p, body):
@@ -367,13 +682,15 @@ def start_fit(p, body):
             res = mf.fit(mf.target, method=method, bounds=bounds, metric=body.get("metric", "rmse"),
                          start=0, stop=mf.split_row, maxiter=job["maxiter"], progress=progress,
                          reset_every=None if body.get("mode", "free") == "free" else int(body.get("horizon") or 1))
-            q = load(p["id"])
-            for k, v in res["params"].items():
-                q["model"]["params"].setdefault(k, {})["value"] = v
-            res.pop("history", None)
-            q["fit"] = clean({**res, "finished": time.time(), "fitted": to_fit, "bounds": bounds})
-            save(q)
-            job["result"] = q["fit"]
+            with PROJECT_WRITE_LOCK:
+                q = load(p["id"])
+                for k, v in res["params"].items():
+                    q["model"]["params"].setdefault(k, {})["value"] = v
+                res.pop("history", None)
+                q["fit"] = clean({**res, "finished": time.time(), "fitted": to_fit, "bounds": bounds,
+                                  "mode": body.get("mode", "free"), "horizon": int(body.get("horizon") or 1)})
+                save(q)
+                job["result"] = q["fit"]
             job["status"] = "cancelled" if res["cancelled"] else "done"
         except Exception as exc:  # report any failure to the UI instead of a silent dead thread
             job["status"], job["error"] = "error", str(exc)
@@ -724,37 +1041,71 @@ def create_app():
             case["model"].update(body["model"])
         case["uses"] = [u for u in (body.get("uses") or []) if u != case["id"]]
         p.setdefault("cases", []).append(case)
+        try:
+            validate_case_graph(p)
+        except Exception:
+            p["cases"].pop()
+            raise
         save(p)
         return clean(case)
 
     @app.get("/api/projects/{pid}/cases/chain")
     def case_chain(pid: str):
-        """Dependency overview: cases as nodes, parameter inheritance as edges.
-        Returns nodes (top to bottom = fit order) and edges for a rotated diagram."""
+        """Dependency overview: cases as nodes, inheritance and &C references as edges."""
         p = load(pid)
         cases = p.get("cases", [])
-        nodes = [{"id": c["id"], "name": c["name"],
-                  "filters": len(c.get("filters", [])),
-                  "fitted": bool(c.get("fit")),
-                  "params": list((c.get("fit") or {}).get("params", {}).keys()),
-                  "target": c["model"].get("target")} for c in cases]
-        edges = []
-        for c in cases:
+        nodes, edges = [], []
+        for number, c in enumerate(cases, start=1):
+            try:
+                _, _, info = compile_model(c["model"]["text"])
+                refs = info.get("case_refs", [])
+            except ModelError:
+                refs = []
+            node = {"id": c["id"], "name": c["name"], "number": number,
+                    "filters": len(c.get("filters", [])),
+                    "fitted": bool(c.get("fit")),
+                    "stale": bool((c.get("fit") or {}).get("stale")),
+                    "params": list((c.get("fit") or {}).get("params", {}).keys()),
+                    "target": c["model"].get("target"), "case_refs": refs,
+                    "linked_params": []}
+            nodes.append(node)
             for u in c.get("uses", []):
-                edges.append({"from": u, "to": c["id"]})
-        # topological fit order: cases with no un-fitted dependencies first
+                edges.append({"from": u, "to": c["id"], "kind": "inherit"})
+            for ref in refs:
+                match = _CASE_REF_RE.fullmatch(ref)
+                if not match:
+                    continue
+                number = int(match.group(1))
+                param = match.group(2)
+                if 1 <= number <= len(cases):
+                    source = cases[number - 1]
+                    edges.append({"from": source["id"], "to": c["id"], "kind": "parameter",
+                                  "ref": ref, "parameter": param})
+                    node["linked_params"].append(param)
+        for edge in edges:
+            if edge["kind"] == "parameter":
+                source_node = next(n for n in nodes if n["id"] == edge["from"])
+                source_node["linked_params"].append(edge["parameter"])
+        for node in nodes:
+            node["linked_params"] = sorted(set(node["linked_params"]))
+        deps = {c["id"]: set() for c in cases}
+        for edge in edges:
+            deps[edge["to"]].add(edge["from"])
+        # Topological fit order: cases with no un-fitted dependencies first.
         order, seen = [], set()
         remaining = {c["id"]: c for c in cases}
+        cycle = False
         while remaining:
-            ready = [cid for cid, c in remaining.items()
-                     if all(u in seen or u not in remaining for u in c.get("uses", []))]
-            if not ready:  # cycle: just take the first
+            ready = [cid for cid in remaining
+                     if all(u in seen or u not in remaining for u in deps[cid])]
+            if not ready:  # keep the overview usable, but mark the cycle
+                cycle = True
                 ready = [next(iter(remaining))]
             for cid in ready:
                 order.append(cid)
                 seen.add(cid)
                 del remaining[cid]
-        return clean({"nodes": nodes, "edges": edges, "order": order})
+        return clean({"nodes": nodes, "edges": edges, "order": order, "cycle": cycle})
 
     @app.get("/api/projects/{pid}/cases/{cid}")
     def get_case(pid: str, cid: str):
@@ -766,22 +1117,86 @@ def create_app():
         body = await request.json()
         p = load(pid)
         case = case_entry(p, cid)
+        before_full = json.loads(json.dumps(case))
+        before = json.dumps({k: case.get(k) for k in ("filters", "uses", "model")}, sort_keys=True)
         for key in ("name", "filters", "uses"):
             if key in body:
                 case[key] = body[key]
         if "model" in body:
             case["model"].update(body["model"])
         case["uses"] = [u for u in case.get("uses", []) if u != cid]
+        try:
+            validate_case_graph(p)
+        except Exception:
+            case.clear()
+            case.update(before_full)
+            raise
+        after = json.dumps({k: case.get(k) for k in ("filters", "uses", "model")}, sort_keys=True)
+        if after != before and any(k in body for k in ("filters", "uses", "model")):
+            invalidate_case_fit(p, cid)
         save(p)
         return clean(case)
+
+    @app.post("/api/projects/{pid}/cases/{cid}/model/check")
+    async def case_model_check(pid: str, cid: str, request: Request):
+        """Validate and optionally save one case's model without touching the project model."""
+        body = await request.json()
+        p = load(pid)
+        case = case_entry(p, cid)
+        old_model = json.loads(json.dumps(case["model"]))
+        try:
+            case["model"]["text"] = body.get("text", case["model"]["text"])
+            validate_case_graph(p)
+            s = model_summary({**p, "model": case["model"]})
+            if body.get("save", True):
+                old = case["model"].get("params") or {}
+                case["model"]["params"] = {
+                    k: {**old.get(k, {}), **v} for k, v in s["params"].items()
+                }
+                case["model"]["fixed"] = s["fixed"]
+                if s["target"] and not case["model"].get("target"):
+                    case["model"]["target"] = s["target"]
+                if json.dumps(case["model"], sort_keys=True) != json.dumps(old_model, sort_keys=True):
+                    invalidate_case_fit(p, cid)
+                save(p)
+        except Exception:
+            case["model"] = old_model
+            raise
+        return clean(s)
 
     @app.delete("/api/projects/{pid}/cases/{cid}")
     def delete_case(pid: str, cid: str):
         p = load(pid)
         case_entry(p, cid)
+        removed_number = case_number(p, cid)
+        new_texts, affected = {}, set()
+        for other in p["cases"]:
+            if other["id"] == cid:
+                continue
+            try:
+                _, _, info = compile_model(other["model"]["text"])
+            except ModelError:
+                info = {}
+            for ref in info.get("case_refs", []):
+                match = _CASE_REF_RE.fullmatch(ref)
+                if match and int(match.group(1)) == removed_number:
+                    raise HTTPException(400, f"Case '{other['name']}' references '{ref}'. Remove that reference before deleting this case.")
+            def remap(match):
+                number = int(match.group(1))
+                return f"&C{number - 1}_{match.group(2)}" if number > removed_number else match.group(0)
+            text = _CASE_REF_SUB.sub(remap, other["model"]["text"])
+            if text != other["model"]["text"]:
+                new_texts[other["id"]] = text
+            if cid in (other.get("uses") or []) or other["id"] in new_texts:
+                affected.add(other["id"])
         p["cases"] = [c for c in p["cases"] if c["id"] != cid]
-        for c in p["cases"]:  # remove references to the deleted case
+        for c in p["cases"]:
             c["uses"] = [u for u in c.get("uses", []) if u != cid]
+            if c["id"] in new_texts:
+                c["model"]["text"] = new_texts[c["id"]]
+        validate_case_graph(p)
+        for affected_id in affected:
+            invalidate_case_fit(p, affected_id)
         save(p)
         return {"ok": True}
 
@@ -801,12 +1216,17 @@ def create_app():
         case = case_entry(p, cid)
         mf = case_fitter(p, case)
         try:
-            out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1), body.get("part", "all"))
+            out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1), body.get("part", "all"),
+                              params=body.get("params"), row_mask=mf.case_row_mask, filter_rows=True,
+                              extra=[c for c in body.get("extra", []) if c in mf.DF.columns])
         except (KeyError, TypeError) as exc:
             raise HTTPException(400, f"The model could not run: {exc}")
         out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
+        out["parameters"] = {k: mf.constants[k] for k in mf.constants}
         out["filter_info"] = mf.case_filter_info
         out["inherited"] = mf.case_inherited
+        out["case_refs"] = getattr(mf, "case_refs", [])
+        out["case"] = {"id": cid, "name": case["name"], "number": case_number(p, cid)}
         return clean(out)
 
     @app.post("/api/projects/{pid}/cases/{cid}/fit")
@@ -814,6 +1234,7 @@ def create_app():
         body = await request.json()
         p = load(pid)
         case = case_entry(p, cid)
+        validate_case_fit_dependencies(p, cid)
         mf = case_fitter(p, case)
         if mf.case_filter_info["kept"] < 3:
             raise HTTPException(400, f"Case '{case['name']}' has too little data after filtering "
@@ -854,15 +1275,19 @@ def create_app():
                              start=0, stop=mf.split_row, maxiter=job["maxiter"], progress=progress,
                              reset_every=None if body.get("mode", "free") == "free" else int(body.get("horizon") or 1),
                              row_mask=mf.case_row_mask[:mf.split_row])
-                q = load(p["id"])
-                c = case_entry(q, cid)
-                for k, v in res["params"].items():
-                    c["model"]["params"].setdefault(k, {})["value"] = v
-                res.pop("history", None)
-                c["fit"] = clean({**res, "finished": time.time(), "fitted": to_fit, "bounds": bounds,
-                                  "filter_info": mf.case_filter_info, "inherited": mf.case_inherited})
-                save(q)
-                job["result"] = c["fit"]
+                with PROJECT_WRITE_LOCK:
+                    q = load(p["id"])
+                    c = case_entry(q, cid)
+                    for k, v in res["params"].items():
+                        c["model"]["params"].setdefault(k, {})["value"] = v
+                    res.pop("history", None)
+                    c["fit"] = clean({**res, "finished": time.time(), "fitted": to_fit, "bounds": bounds,
+                                      "filter_info": mf.case_filter_info, "inherited": mf.case_inherited,
+                                      "case_refs": getattr(mf, "case_refs", []),
+                                      "mode": body.get("mode", "free"), "horizon": int(body.get("horizon") or 1)})
+                    mark_dependents_stale(q, cid)
+                    save(q)
+                    job["result"] = c["fit"]
                 job["status"] = "cancelled" if res["cancelled"] else "done"
             except Exception as exc:
                 job["status"], job["error"] = "error", str(exc)
@@ -892,13 +1317,34 @@ def create_app():
     async def simulate(pid: str, request: Request):
         body = await request.json()
         p = load(pid)
-        mf = build_fitter(p)
         try:
-            out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1), body.get("part", "all"),
-                              extra=[c for c in body.get("extra", []) if c in mf.DF.columns])
+            cid = body.get("case")
+            case = None
+            if cid:
+                case = case_entry(p, cid)
+                original = merged_df(pid)
+                base, case_info = filtered_merged_df(pid, case.get("filters", []))
+                df = prediction_frame(p, body, base_df=base)
+                mf = case_fitter(p, case, df_override=df, filters_applied=True,
+                                 filter_info=case_info, original_rows=len(original))
+            else:
+                df = prediction_frame(p, body)
+                mf = build_fitter(p, df_override=df)
+            strict = bool(df.attrs.get("strict_inputs"))
+            out = sim_payload(mf, body.get("mode", "free"), body.get("horizon", 1),
+                              "all" if strict else body.get("part", "all"),
+                              extra=[c for c in body.get("extra", []) if c in mf.DF.columns],
+                              row_mask=getattr(mf, "case_row_mask", None) if cid else None,
+                              filter_rows=bool(cid), include_split=not strict)
         except (KeyError, TypeError) as exc:
             raise HTTPException(400, f"The model could not run: {exc}")
         out["params"] = {k: mf.constants[k] for k in mf.summary["params"]}
+        out["parameters"] = {k: mf.constants[k] for k in mf.constants}
+        out["case_refs"] = getattr(mf, "case_refs", [])
+        if cid:
+            out["case"] = {"id": cid, "name": case["name"], "number": case_number(p, cid)}
+            out["filter_info"] = getattr(mf, "case_filter_info", {})
+            out["inherited"] = getattr(mf, "case_inherited", {})
         return clean(out)
 
     @app.get("/api/projects/{pid}/simulate.csv")
@@ -960,6 +1406,25 @@ def create_app():
             out[name] = {"x": xs, "y": ys, "value": v}
         return clean(out)
 
+    @app.post("/api/projects/{pid}/cases/{cid}/sweep")
+    async def case_sweep(pid: str, cid: str, request: Request):
+        body = await request.json()
+        p = load(pid)
+        case = case_entry(p, cid)
+        mf = case_fitter(p, case)
+        names = [k for k in mf.summary["params"]]
+        mf.setSolveList(Array=names)
+        out = {}
+        for name in body.get("names") or names:
+            v = float(mf.constants[name])
+            pr = case["model"]["params"].get(name, {})
+            lo = float(pr["lo"]) if pr.get("lo") is not None else v * 0.5
+            hi = float(pr["hi"]) if pr.get("hi") is not None else v * 1.5
+            lo, hi = max(lo, v - (hi - lo) * 0.5), min(hi, v + (hi - lo) * 0.5)
+            xs, ys = mf.sweep(name, lo, hi, mf.target, n=31, metric="rmse", stop=mf.split_row)
+            out[name] = {"x": xs, "y": ys, "value": v}
+        return clean(out)
+
     # ---- import / export
     @app.get("/api/projects/{pid}/export")
     def export(pid: str):
@@ -969,13 +1434,16 @@ def create_app():
             z.writestr("project.json", json.dumps(p, indent=1, default=_json_default))
             for f in p["files"]:
                 z.writestr(f"files/{f['id']}", file_bytes(pid, f["id"]))
+            for i, case in enumerate(p.get("cases", []), start=1):
+                z.writestr(f"cases/case_{i}.json", json.dumps(case, indent=1, default=_json_default))
+                z.writestr(f"cases/case_{i}.txt", case["model"]["text"])
             mfile = pdir(pid) / "merged.pkl"
             if mfile.exists():
                 z.writestr("merged.csv", pd.read_pickle(mfile).to_csv())
             params = {k: v.get("value") for k, v in p["model"]["params"].items()}
             z.writestr("model.txt", p["model"]["text"])
             z.writestr("parameters.json", json.dumps({**params, **p["model"].get("fixed", {})}, indent=1))
-            z.writestr("run_with_python.py", SCRIPT_TEMPLATE.format(target=p["model"].get("target")))
+            z.writestr("run_with_python.py", SCRIPT_TEMPLATE)
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", p["name"])
         return Response(buf.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="{name}.fimufit.zip"'})
@@ -986,9 +1454,18 @@ def create_app():
         try:
             z = zipfile.ZipFile(io.BytesIO(raw))
             p = json.loads(z.read("project.json"))
+            if not p.get("cases"):
+                case_files = sorted(n for n in z.namelist() if re.fullmatch(r"cases/case_\d+\.json", n))
+                if case_files:
+                    p["cases"] = [json.loads(z.read(n)) for n in case_files]
         except Exception:
             raise HTTPException(400, "This is not a fimufit project file (.fimufit.zip).")
         p["id"] = uuid.uuid4().hex[:12]
+        p.setdefault("cases", [])
+        try:
+            validate_case_graph(p)
+        except HTTPException as exc:
+            raise HTTPException(400, f"Invalid case dependencies in project file: {exc.detail}")
         d = home() / "projects" / p["id"]
         (d / "files").mkdir(parents=True)
         for f in p["files"]:
@@ -1032,22 +1509,193 @@ def apply_example_mapping(p):
     p["order"] = ["Tobj", "Tenv", "Psol", "Pe"]
 
 
-SCRIPT_TEMPLATE = '''"""Re-run this project without the UI:  pip install fimufit  then  python run_with_python.py"""
+SCRIPT_TEMPLATE = r'''"""Re-run this fimufit project without the web UI.
+
+Install fimufit, extract this zip, then run ``python run_with_python.py``.
+Project filters and each case's filters are applied to merged.csv. Cases run in
+dependency order and results are written to results/*.csv.
+"""
 import json
+import re
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
+
 from mufit import MultiFitter
+from mufit.dataprep import apply_filters
+from mufit.model import compile_model
 
-model = open("model.txt").read()
-params = json.load(open("parameters.json"))
-data = pd.read_csv("merged.csv", index_col=0, parse_dates=True)
-dt = (data.index[1] - data.index[0]).total_seconds()
+ROOT = Path(__file__).resolve().parent
+project = json.loads((ROOT / "project.json").read_text(encoding="utf-8"))
+data = pd.read_csv(ROOT / "merged.csv", index_col=0, parse_dates=True)
+data.index = pd.to_datetime(data.index)
+dt = (data.index[1] - data.index[0]).total_seconds() if len(data) > 1 else 60
+project_data, _ = apply_filters(data, project.get("filters") or [])
+cases = project.get("cases") or []
+case_by_id = {case["id"]: case for case in cases}
+CASE_REF = re.compile(r"^&C(\d+)_([A-Za-z_][A-Za-z0-9_]*)$")
 
-mf = MultiFitter(model=model)
-mf.dt = dt
-mf.loadData(data.ffill().bfill().reset_index(drop=True))
-mf.loadConstants(params)
-result = mf.run(err="{target}")
-print("RMSE:", ((result["residual"][1:] ** 2).mean()) ** 0.5)
+
+def case_dependencies(case):
+    _, _, info = compile_model(case["model"]["text"])
+    deps = set(case.get("uses") or [])
+    for ref in info.get("case_refs", []):
+        match = CASE_REF.fullmatch(ref)
+        if not match:
+            raise ValueError(f"Invalid case reference '{ref}'")
+        number = int(match.group(1))
+        if not 1 <= number <= len(cases):
+            raise ValueError(f"Case reference '{ref}' points to a missing case")
+        deps.add(cases[number - 1]["id"])
+    deps.discard(case["id"])
+    return deps
+
+
+def ordered_cases():
+    order, visiting, visited = [], set(), set()
+
+    def visit(case):
+        cid = case["id"]
+        if cid in visiting:
+            raise ValueError("Case dependencies contain a cycle")
+        if cid in visited:
+            return
+        visiting.add(cid)
+        for dep in case_dependencies(case):
+            if dep not in case_by_id:
+                raise ValueError(f"Unknown case dependency '{dep}'")
+            visit(case_by_id[dep])
+        visiting.remove(cid)
+        visited.add(cid)
+        order.append(case)
+
+    for case in cases:
+        visit(case)
+    return order
+
+
+def case_value(case, param):
+    fit = case.get("fit") or {}
+    if fit and not fit.get("stale"):
+        if param in (fit.get("params") or {}):
+            return float(fit["params"][param])
+        if param in (fit.get("inherited") or {}):
+            return float(fit["inherited"][param])
+    params = case["model"].get("params") or {}
+    if param in params:
+        return float(params[param].get("value", 1.0))
+    fixed = case["model"].get("fixed") or {}
+    if param in fixed:
+        return float(fixed[param])
+    raise ValueError(f"Case '{case['name']}' has no parameter or constant '{param}'")
+
+
+def constants_for(model, info, case=None):
+    params = model.get("params") or {}
+    fixed = model.get("fixed") or {}
+    consts = {name: params.get(name, {}).get("value", 1.0) for name in info["fit"]}
+    consts.update({name: fixed.get(name, 1.0) for name in info["fixed"]})
+    if case:
+        for used_id in case.get("uses") or []:
+            used = case_by_id[used_id]
+            fit = used.get("fit") or {}
+            if fit and not fit.get("stale"):
+                consts.update(fit.get("inherited") or {})
+                consts.update(fit.get("params") or {})
+    for ref in info.get("case_refs", []):
+        match = CASE_REF.fullmatch(ref)
+        if not match:
+            raise ValueError(f"Invalid case reference '{ref}'")
+        number = int(match.group(1))
+        if not 1 <= number <= len(cases):
+            raise ValueError(f"Case reference '{ref}' points to a missing case")
+        consts[ref] = case_value(cases[number - 1], match.group(2))
+    return consts
+
+
+def target_for(model, info, df):
+    targets = [name for name in info["outputs"] if name in df.columns]
+    target = model.get("target")
+    if target in targets:
+        return target
+    states = [name for name in info["states"] if name in targets]
+    if states:
+        return states[0]
+    if targets:
+        return targets[0]
+    raise ValueError("No equation has the same name as a measured data column")
+
+
+def run_one(label, model, df, case=None):
+    _, _, info = compile_model(model["text"])
+    need = [name for name in info["inputs"] if name != "dt"]
+    if need:
+        complete = df[need].notna().all(axis=1)
+        if not complete.any():
+            raise ValueError("No rows have all required model inputs")
+        first, last = complete.idxmax(), complete[::-1].idxmax()
+        df = df.loc[first:last].copy()
+        df[need] = df[need].ffill().bfill()
+    if len(df) < 3:
+        raise ValueError("Too little data where all model inputs are available")
+    target = target_for(model, info, df)
+    mf = MultiFitter(model=model["text"])
+    mf.dt = dt
+    mf.loadData(df.reset_index(drop=True))
+    mf.time_index = df.index
+    mf.loadConstants(constants_for(model, info, case))
+    initial = {k: v for k, v in (model.get("initial") or {}).items() if v is not None}
+    if initial:
+        mf.loadPredictors(initial)
+    mf.target = target
+    owner = case if case is not None else project
+    fit = owner.get("fit") or {}
+    reset_every = None if fit.get("mode", "free") == "free" else max(1, int(fit.get("horizon") or 1))
+    result = mf.run(err=target, outputs=list(mf.lambdaDict), reset_every=reset_every)
+    residual = result["residual"]
+    finite = np.isfinite(residual)
+    rmse = float(np.sqrt(np.mean(residual[finite] ** 2))) if finite.any() else None
+    print(f"{label}: rows={len(df)} target={target} RMSE={rmse:.6g}" if rmse is not None
+          else f"{label}: rows={len(df)} target={target} RMSE=unavailable")
+    if not result["ok"]:
+        print(f"  warning: the model reported a numeric failure")
+    out = pd.DataFrame({name: result[name] for name in mf.lambdaDict}, index=df.index)
+    out["measured_" + target] = result["measured"]
+    out["residual"] = residual
+    return out
+
+
+def main():
+    if not (ROOT / "merged.csv").exists():
+        raise SystemExit("merged.csv is missing; merge the project data before exporting")
+    if not cases:
+        out = run_one("project", project["model"], project_data)
+        destination = ROOT / "results" / "project.csv"
+        destination.parent.mkdir(exist_ok=True)
+        out.to_csv(destination)
+        print(f"Wrote {destination}")
+        return
+    errors = []
+    for case in ordered_cases():
+        number = next(i for i, item in enumerate(cases, 1) if item["id"] == case["id"])
+        label = f"C{number} · {case['name']}"
+        try:
+            case_data, _ = apply_filters(project_data, case.get("filters") or [])
+            out = run_one(label, case["model"], case_data, case)
+            destination = ROOT / "results" / f"case_{number}.csv"
+            destination.parent.mkdir(exist_ok=True)
+            out.to_csv(destination)
+            print(f"Wrote {destination}")
+        except Exception as exc:
+            errors.append(label)
+            print(f"{label}: ERROR: {exc}")
+    if errors:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
 '''
 
 app = None

@@ -15,6 +15,7 @@ import webbrowser
 def _free_port(host, preferred):
     for port in [preferred] + list(range(preferred + 1, preferred + 50)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind((host if host != "0.0.0.0" else "", port))
                 return port

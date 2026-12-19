@@ -12,6 +12,7 @@ every timestep (exactly like lambdaDict):
 
 * ``$name``  a parameter that will be fitted
 * ``*name``  a fixed constant (set once, never fitted)
+* ``&C2_name``  a parameter or constant from case 2 (case-qualified reference)
 * any other name is an input column from the data, ``dt``, or another equation.
   An equation may use its own name (``Tobj = Tobj + dTobj``): that is the value
   from the previous timestep, which is how states are written.
@@ -48,6 +49,9 @@ _ALLOWED_NODES = (
 
 _LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+?)\s*$")
 _MARKED = re.compile(r"([$*])([A-Za-z_][A-Za-z0-9_]*)")
+# Case-qualified references use a Python-safe placeholder internally.  The
+# original &C2_name form is kept in args so the UI and MultiFitter can resolve it.
+_CASE_REF = re.compile(r"&C(\d+)_([A-Za-z_][A-Za-z0-9_]*)")
 
 
 class ModelError(ValueError):
@@ -76,7 +80,9 @@ def _check_ast(tree, line_no):
 def parse_model(text):
     """! Parse model text into an ordered list of equations.
 
-    @return list of dicts: {name, expr, args, line} where args keep $/* markers.
+    @return list of dicts: {name, expr, args, safe_names, line, tree}.
+    ``args`` keep $/*/& markers for the caller; ``safe_names`` are the valid
+    Python identifiers used in the compiled expression.
     """
     equations = []
     seen = set()
@@ -90,6 +96,16 @@ def parse_model(text):
         name, expr = m.group(1), m.group(2)
         if name in seen:
             raise ModelError(f"'{name}' is defined twice", line_no)
+
+        # Replace &C2_name with a valid identifier before AST parsing, while
+        # retaining the original reference in args for case-aware resolution.
+        case_marked = {}
+        def replace_case(match):
+            safe = f"__case_C{match.group(1)}_{match.group(2)}"
+            case_marked[safe] = match.group(0)
+            return safe
+        expr = _CASE_REF.sub(replace_case, expr)
+
         marked = {}
         for mark, var in _MARKED.findall(expr):
             if var in marked and marked[var] != mark:
@@ -101,15 +117,22 @@ def parse_model(text):
         except SyntaxError as exc:
             raise ModelError(f"syntax error: {exc.msg}", line_no) from None
         _check_ast(tree, line_no)
-        names = []
+        args, safe_names = [], []
         name_nodes = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Name)),
                             key=lambda n: (n.lineno, n.col_offset))
         for node in name_nodes:  # source order, so parameters are listed as written
-            if node.id not in ALLOWED_FUNCS and node.id not in ALLOWED_CONSTS:
-                if node.id not in names:
-                    names.append(node.id)
-        args = [(marked[n] + n) if n in marked else n for n in names]
-        equations.append({"name": name, "expr": clean, "args": args, "line": line_no, "tree": tree})
+            if node.id in ALLOWED_FUNCS or node.id in ALLOWED_CONSTS:
+                continue
+            if node.id in case_marked:
+                arg, safe = case_marked[node.id], node.id
+            else:
+                arg = (marked[node.id] + node.id) if node.id in marked else node.id
+                safe = node.id
+            if arg not in args:
+                args.append(arg)
+                safe_names.append(safe)
+        equations.append({"name": name, "expr": clean, "args": args,
+                          "safe_names": safe_names, "line": line_no, "tree": tree})
         seen.add(name)
     if not equations:
         raise ModelError("the model is empty; write at least one 'name = expression' line")
@@ -117,7 +140,7 @@ def parse_model(text):
 
 
 def _make_func(eq):
-    names = [a.lstrip("$*") for a in eq["args"]]
+    names = eq.get("safe_names") or [a.lstrip("$*") for a in eq["args"]]
     code = compile(eq["tree"], f"<model line {eq['line']}>", "eval")
     env = {"__builtins__": {}}
     env.update(ALLOWED_FUNCS)
@@ -134,34 +157,40 @@ def compile_model(text):
     """! Compile model text into (lambdaMap, lambdaDict, info).
 
     info = {"fit": [...], "fixed": [...], "inputs": [...], "outputs": [...],
-            "states": [...], "edges": [(src, dst), ...]}
+            "states": [...], "edges": [(src, dst), ...], "case_refs": [...]}
+    Case-qualified references (&C2_name) are metadata, not data inputs.
     """
     eqs = parse_model(text)
     lambdaMap, lambdaDict = {}, {}
-    fit, fixed, inputs, edges = [], [], [], []
+    fit, fixed, inputs, edges, case_refs = [], [], [], [], []
     outputs = [e["name"] for e in eqs]
     states = []
     for eq in eqs:
         lambdaMap[eq["name"]] = eq["args"]
         lambdaDict[eq["name"]] = _make_func(eq)
         for a in eq["args"]:
-            bare = a.lstrip("$*")
-            if a.startswith("$"):
-                if bare not in fit:
-                    fit.append(bare)
-            elif a.startswith("*"):
-                if bare not in fixed:
-                    fixed.append(bare)
-            elif bare not in outputs and bare not in inputs:
-                inputs.append(bare)
-            if bare == eq["name"] and bare not in states:
-                states.append(bare)
+            if a.startswith("&"):
+                if a not in case_refs:
+                    case_refs.append(a)
+                bare = a
+            else:
+                bare = a.lstrip("$*")
+                if a.startswith("$"):
+                    if bare not in fit:
+                        fit.append(bare)
+                elif a.startswith("*"):
+                    if bare not in fixed:
+                        fixed.append(bare)
+                elif bare not in outputs and bare not in inputs:
+                    inputs.append(bare)
+                if bare == eq["name"] and bare not in states:
+                    states.append(bare)
             edges.append((bare, eq["name"]))
     clash = set(fit + fixed) & set(outputs + inputs)
     if clash:
         raise ModelError(f"{', '.join(sorted(clash))} is used both as parameter and as variable")
     info = {"fit": fit, "fixed": fixed, "inputs": inputs, "outputs": outputs,
-            "states": states, "edges": edges}
+            "states": states, "edges": edges, "case_refs": case_refs}
     return lambdaMap, lambdaDict, info
 
 

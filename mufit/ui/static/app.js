@@ -128,7 +128,7 @@ function drawStack(el, chart, columns, opts = {}) {
 
 // ------------------------------------------------------------------ state + routing
 const S = { project: null, info: null, summary: null, step: "data", job: null, pollTimer: null };
-const STEPS = ["data", "model", "test", "fit", "predict"];
+const STEPS = ["data", "model", "test", "fit", "results", "predict"];
 
 window.addEventListener("hashchange", route);
 document.addEventListener("DOMContentLoaded", async () => {
@@ -145,6 +145,7 @@ function go(step) { location.hash = `#/p/${S.project.id}/${step}`; }
 
 async function route() {
   clearInterval(S.pollTimer);
+  if (S.pollTimers) { S.pollTimers.forEach((timer) => clearInterval(timer)); S.pollTimers = new Set(); }
   const m = location.hash.match(/^#\/p\/([a-z0-9]+)(?:\/(\w+))?/);
   if (!m) return renderHome();
   if (!S.project || S.project.id !== m[1]) {
@@ -155,7 +156,7 @@ async function route() {
   chrome(true);
   const main = $("#main");
   main.replaceChildren();
-  ({ data: renderData, model: renderModel, test: renderTest, fit: renderFit, predict: renderPredict })[S.step](main);
+  ({ data: renderData, model: renderModel, test: renderTest, fit: renderFit, results: renderResults, predict: renderPredict })[S.step](main);
   main.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
@@ -177,7 +178,8 @@ function updateRail() {
     data: !!p.merged,
     model: !!(p.merged && p.model.target && Object.values(p.model.params || {}).every((v) => v.lo != null && v.hi != null)),
     test: !!(p.model.tested || p.fit),
-    fit: !!p.fit,
+    fit: !!p.fit || (p.cases || []).some((c) => !!c.fit),
+    results: !!p.fit || (p.cases || []).some((c) => !!c.fit),
     predict: false,
   };
   $$("#rail li").forEach((li) => {
@@ -194,6 +196,11 @@ function stepHead(title, text, ...extra) {
 function nextBar(hint, label, step, enabled = true) {
   return h("div", { class: "next-bar" }, h("span", { class: "hint" }, hint || ""),
     h("button", { disabled: !enabled, onclick: () => go(step) }, label));
+}
+
+function caseLinkedParams(case_) {
+  return new Set(case_ && S.caseChain
+    ? (S.caseChain.nodes.find((n) => n.id === case_.id)?.linked_params || []) : []);
 }
 
 // ------------------------------------------------------------------ home
@@ -297,11 +304,12 @@ function renderData(main) {
   }
 
   const genBox = h("div", {});
+  const outliers = outlierPanel();
   S.genBox = genBox;
   main.append(
     stepHead("Data", "Add your CSV files, give each measured column the name your model will use, and merge everything onto one time grid.",
       h("button", { class: "ghost", onclick: () => openGenerator() }, "Generate data")),
-    drop, genBox,
+    drop, genBox, outliers,
     h("div", { style: { height: "1.25rem" } }),
   );
   if (S.gen && S.gen.pid === p.id) renderGenerator();
@@ -310,7 +318,7 @@ function renderData(main) {
     return;
   }
   main.append(h("h2", {}, "Files"), ...p.files.map((f) => fileCard(f)));
-  S.sections = { board: mappingBoard(), align: alignPanel(), merge: mergePanel(), filters: filterPanel(), cases: casesPanel() };
+  S.sections = { outliers, board: mappingBoard(), align: alignPanel(), merge: mergePanel(), filters: filterPanel(), cases: casesPanel() };
   main.append(S.sections.board, S.sections.align, S.sections.merge, S.sections.filters, S.sections.cases);
   main.append(nextBar(p.merged ? `${p.merged.rows.toLocaleString()} rows, every ${fmtDuration(p.merged.interval)}` : "Merge the data to continue",
     "Continue to Model", "model", !!p.merged));
@@ -655,6 +663,44 @@ const FILTER_OP_LABELS = {
   "outlier_z": "remove outliers (z-score)", "outlier_iqr": "remove outliers (IQR)", "outlier_mad": "remove outliers (robust MAD)",
 };
 const OUTLIER_OPS = ["outlier_z", "outlier_iqr", "outlier_mad"];
+const CONDITION_OP_LABELS = Object.fromEntries(
+  Object.entries(FILTER_OP_LABELS).filter(([op]) => !OUTLIER_OPS.includes(op)));
+
+function outlierPanel() {
+  const p = S.project;
+  const panel = h("section", { class: "panel raw-outliers" });
+  if (!p.merged) { panel.hidden = true; return panel; }
+  const cols = p.merged.columns || [];
+  const methods = [["", "none"], ["outlier_z", "z-score"], ["outlier_iqr", "IQR"], ["outlier_mad", "robust MAD"]];
+  const rows = cols.map((name) => {
+    const cfg = (p.targets[name] || {}).outliers || {};
+    const method = h("select", { "aria-label": `Outlier method for ${name}` },
+      methods.map(([v, l]) => h("option", { value: v, selected: (cfg.method || "") === v }, l)));
+    const threshold = h("input", { type: "number", step: "any", min: 0.1,
+      value: cfg.threshold ?? (cfg.method === "outlier_iqr" ? 1.5 : 3.0),
+      style: { width: "6rem" }, "aria-label": `Outlier threshold for ${name}`, hidden: !cfg.method });
+    const save = debounce(async () => {
+      const targets = { ...p.targets, [name]: { ...(p.targets[name] || {}) } };
+      if (method.value) targets[name].outliers = { method: method.value, threshold: +threshold.value || (method.value === "outlier_iqr" ? 1.5 : 3.0) };
+      else delete targets[name].outliers;
+      try {
+        S.project = await api("PATCH", `/api/projects/${p.id}`, { targets });
+        await autoMerge();
+        await refreshData(false);
+        toast(`${name}: ${method.value ? "outlier removal saved" : "outlier removal disabled"}`);
+      } catch (e) { toast(e.message, true); }
+    }, 350);
+    method.addEventListener("change", () => { threshold.hidden = !method.value; save(); });
+    threshold.addEventListener("change", save);
+    return h("div", { class: "row center", style: { padding: ".35rem 0", borderBottom: "1px solid var(--rule-2)" } },
+      h("code", {}, name), h("span", { class: "spacer" }), method, threshold);
+  });
+  panel.append(
+    h("h2", {}, "Raw dataset · outlier removal"),
+    h("p", { class: "muted" }, "Remove sensor spikes before merging and before project/case filters. Choose a method per column; outliers become gaps and are then filled according to the column’s fill setting."),
+    rows);
+  return panel;
+}
 
 function filterPanel() {
   const p = S.project;
@@ -686,7 +732,7 @@ function filterPanel() {
       const colSel = h("select", { "aria-label": "Column", onchange: (e) => { f.column = e.target.value; save(); } },
         cols.map((c) => h("option", { value: c, selected: c === f.column }, c)));
       const opSel = h("select", { "aria-label": "Condition", onchange: (e) => { f.op = e.target.value; drawRows(); save(); } },
-        Object.entries(FILTER_OP_LABELS).map(([v, l]) => h("option", { value: v, selected: v === f.op }, l)));
+        Object.entries(CONDITION_OP_LABELS).map(([v, l]) => h("option", { value: v, selected: v === f.op }, l)));
       let valInput;
       if (isOutlier) {
         valInput = h("input", { type: "number", step: "any", value: f.threshold ?? (f.op === "outlier_iqr" ? 1.5 : 3.0),
@@ -721,15 +767,12 @@ function filterPanel() {
 
   panel.append(
     h("h2", {}, "Filter rows"),
-    h("p", { class: "muted" }, "Keep only the rows you want to model: night time (solar = 0), a temperature range, … Or remove outliers: sensor spikes that would distort the fit. Filters here apply to the whole project; cases below can have their own."),
+    h("p", { class: "muted" }, "Keep only the rows you want to model: night time (solar = 0), a temperature range, … These project filters run after the raw outlier settings above; cases below can add their own conditions."),
     rowsBox,
     h("div", { class: "row", style: { marginTop: ".4rem" } },
       h("button", { class: "ghost small", onclick: () => {
         filters.push({ column: cols[0], op: "<", value: 0 }); drawRows(); save();
-      } }, "+ Condition"),
-      h("button", { class: "ghost small", onclick: () => {
-        filters.push({ column: cols[0], op: "outlier_z", threshold: 3.0 }); drawRows(); save();
-      } }, "+ Outlier removal")),
+      } }, "+ Condition")),
     resultBox, chartBox);
   drawRows();
   if (filters.length) preview();
@@ -824,7 +867,7 @@ function casesPanel() {
       filtersBox.replaceChildren(...case_.filters.map((f, i) => h("div", { class: "row center", style: { gap: ".4rem", marginBottom: ".3rem" } },
         h("select", { onchange: (e) => { f.column = e.target.value; } }, cols.map((col) => h("option", { value: col, selected: col === f.column }, col))),
         h("select", { onchange: (e) => { f.op = e.target.value; drawFilterEdits(); } },
-          Object.entries(FILTER_OP_LABELS).map(([v, l]) => h("option", { value: v, selected: v === f.op }, l))),
+          Object.entries(CONDITION_OP_LABELS).map(([v, l]) => h("option", { value: v, selected: v === f.op }, l))),
         OUTLIER_OPS.includes(f.op)
           ? h("input", { type: "number", step: "any", value: f.threshold ?? 3, style: { width: "5rem" }, oninput: (e) => { f.threshold = +e.target.value; } })
           : f.op === "between"
@@ -892,14 +935,19 @@ const GEN_KINDS = {
   random: ["Random walk", [["mean", "Start at", 0], ["step", "Step size", 0.1], ["min", "Lowest", ""], ["max", "Highest", ""]]],
 };
 
-async function openGenerator(file) {
+async function openGenerator(file, predictInput = null, box = null) {
   const p = S.project;
+  if (box) S.genBox = box;
   if (!S.genTemplates) {
     try { S.genTemplates = await api("GET", "/api/profiles/templates"); } catch (e) { return toast(e.message, true); }
   }
-  const base = file && file.generator ? file.generator : S.genTemplates.templates.room.spec;
+  const base = predictInput ? {
+    start: p.merged.start, interval: p.merged.interval, length: p.merged.rows,
+    columns: [{ name: predictInput.name, kind: "constant", value: 0, noise: 0 }],
+    simulate: { enabled: false },
+  } : (file && file.generator ? file.generator : S.genTemplates.templates.room.spec);
   S.gen = { pid: p.id, fid: file ? file.id : null, name: file ? file.name.replace(/\.csv$/i, "") : "generated",
-    spec: JSON.parse(JSON.stringify(base)) };
+    spec: JSON.parse(JSON.stringify(base)), predictInput };
   S.gen.spec.simulate = S.gen.spec.simulate || { enabled: false };
   renderGenerator();
   S.genBox.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -907,6 +955,7 @@ async function openGenerator(file) {
 
 function renderGenerator() {
   const G = S.gen, p = S.project, spec = G.spec;
+  const isPredict = !!G.predictInput;
   const box = S.genBox;
   if (!box) return;
   const preview = h("div", { class: "plot" });
@@ -1001,6 +1050,7 @@ function renderGenerator() {
   const sim = spec.simulate;
   const simToggle = h("input", { type: "checkbox", checked: !!sim.enabled, onchange: (e) => { sim.enabled = e.target.checked; drawModel(); refresh(); } });
   async function drawModel() {
+    if (isPredict) { modelBox.replaceChildren(); return; }
     if (!sim.enabled) { modelBox.replaceChildren(); return; }
     modelBox.replaceChildren(h("p", { class: "muted" }, "Reading the model…"));
     let s;
@@ -1025,33 +1075,45 @@ function renderGenerator() {
   }
 
   box.replaceChildren(h("section", { class: "panel generator" },
-    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, G.fid ? "Edit generated data" : "Generate data"), h("span", { class: "spacer" }), tmpl),
-    h("p", { class: "muted" }, "Build input profiles yourself, for example to try a model before you have measurements, or to create test data where the right answer is known."),
+    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, isPredict ? `Generate profile for ${G.predictInput.name}` : (G.fid ? "Edit generated data" : "Generate data")), h("span", { class: "spacer" }), isPredict ? null : tmpl),
+    h("p", { class: "muted" }, isPredict ? `This profile will replace only the ${G.predictInput.name} input when you run Predict.` : "Build input profiles yourself, for example to try a model before you have measurements, or to create test data where the right answer is known."),
     h("div", { class: "row" },
-      h("label", { class: "field" }, h("span", {}, "File name"), nameIn),
+      isPredict ? h("p", { class: "muted" }, `Input variable: ${G.predictInput.name}`) : h("label", { class: "field" }, h("span", {}, "File name"), nameIn),
       h("label", { class: "field" }, h("span", {}, "Start (UTC)"), startIn),
       h("label", { class: "field" }, h("span", {}, "Time step"), h("span", { class: "row center", style: { gap: ".4rem" } }, stepIn, unitSel)),
       h("label", { class: "field" }, h("span", {}, "Rows"), h("input", { type: "number", min: 2, step: 1, value: spec.length, style: { width: "7rem" },
         oninput: (e) => { spec.length = Math.max(2, Math.round(+e.target.value)); showSpan(); refresh(); } }), span)),
     h("h3", { style: { marginTop: "1.1rem" } }, "Columns"),
     colsBox,
-    h("button", { class: "ghost small", onclick: () => {
+    !isPredict ? h("button", { class: "ghost small", onclick: () => {
       let n = 1; while (spec.columns.some((c) => c.name === `x${n}`)) n++;
       spec.columns.push({ name: `x${n}`, kind: "constant", value: 0, noise: 0 }); renderGenerator();
-    } }, "Add column"),
-    h("h3", { style: { marginTop: "1.1rem" } }, h("label", { class: "row center", style: { gap: ".5rem" } }, simToggle, "Also calculate a column with the model")),
-    modelBox,
+    } }, "Add column") : null,
+    !isPredict ? [h("h3", { style: { marginTop: "1.1rem" } }, h("label", { class: "row center", style: { gap: ".5rem" } }, simToggle, "Also calculate a column with the model")), modelBox] : null,
     h("h3", { style: { marginTop: "1.1rem" } }, "Preview"), msg, preview,
     h("div", { class: "row", style: { marginTop: "1rem" } },
       h("button", { onclick: async () => {
+        if (isPredict) {
+          const predict = G.predictInput;
+          S.predictSources = S.predictSources || {};
+          S.predictSources[predict.key] = S.predictSources[predict.key] || {};
+          S.predictSources[predict.key][predict.name] = { source: "generate", spec: JSON.parse(JSON.stringify(spec)) };
+          S.gen = null; box.replaceChildren();
+          if (predict.onDone) predict.onDone();
+          return;
+        }
         try {
           const r = await api("POST", `/api/projects/${p.id}/generate`, { spec, name: G.name, fid: G.fid });
           S.project = r.project; S.gen = null; S.merged = null;
           toast(G.fid ? "Generated file updated" : "Generated file added");
           route();
         } catch (e) { toast(e.message, true); }
-      } }, G.fid ? "Update file" : "Add to project"),
-      h("button", { class: "ghost", onclick: () => { S.gen = null; box.replaceChildren(); } }, "Cancel"))));
+      } }, isPredict ? "Use for prediction" : (G.fid ? "Update file" : "Add to project")),
+      h("button", { class: "ghost", onclick: () => {
+        const predict = G.predictInput;
+        S.gen = null; box.replaceChildren();
+        if (predict && predict.onCancel) predict.onCancel();
+      } }, "Cancel"))));
   drawModel();
   refresh();
 }
@@ -1064,7 +1126,7 @@ const msToStr = (ms) => new Date(ms).toISOString().slice(0, 19).replace("T", " "
 async function refreshData(merge = true) {
   if (merge) await autoMerge();
   if (!S.sections) return route();
-  for (const [key, make] of Object.entries({ board: mappingBoard, align: alignPanel, merge: mergePanel, filters: filterPanel, cases: casesPanel })) {
+  for (const [key, make] of Object.entries({ outliers: outlierPanel, board: mappingBoard, align: alignPanel, merge: mergePanel, filters: filterPanel, cases: casesPanel })) {
     const fresh = make();
     S.sections[key].replaceWith(fresh);
     S.sections[key] = fresh;
@@ -1365,11 +1427,92 @@ Tair  = Tair + (Qam + Qout + Pe + Psol * $gsol * 0.001) * dt / $Ca
 `,
 };
 
-function renderModel(main) {
+async function renderModel(main) {
   const p = S.project;
   if (!p.merged) { main.append(stepHead("Model", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
-  const cols = p.merged.columns;
-  const ta = h("textarea", { class: "code", spellcheck: "false", "aria-label": "Model equations", rows: 14 }, p.model.text);
+  const cases = p.cases || [];
+  let chain = null;
+  if (cases.length) {
+    try { chain = await api("GET", `/api/projects/${p.id}/cases/chain`); }
+    catch (e) { toast(e.message, true); }
+  }
+  S.caseChain = chain;
+  const newCase = h("button", { class: "ghost small", onclick: async () => {
+    try {
+      const n = cases.length + 1;
+      await api("POST", `/api/projects/${p.id}/cases`, { name: `Case ${n}`, model: p.model });
+      S.project = await api("GET", `/api/projects/${p.id}`);
+      route();
+    } catch (e) { toast(e.message, true); }
+  } }, "+ New case");
+  main.append(stepHead("Model", cases.length
+    ? "Each case has its own model. Fit simple cases first; later cases can reference their parameters."
+    : "Write the project model, or create a case to give it a separate model.",
+  newCase));
+
+  if (!cases.length) {
+    main.append(h("div", { class: "note" }, h("p", {}, "No cases yet. The project model below is the template for new cases; use + New case to create an independent model.")));
+    main.append(modelEditor(projectModelRef(), { title: "Project model" }));
+  } else {
+    const summaries = {};
+    await Promise.all(cases.map(async (c) => {
+      try { summaries[c.id] = await api("POST", `/api/projects/${p.id}/cases/${c.id}/model/check`, { text: c.model.text, save: false }); }
+      catch { summaries[c.id] = null; }
+    }));
+    const flow = h("section", { class: "panel" },
+      h("h2", {}, "Integrated case + equation flowchart"),
+      h("p", { class: "muted" }, "Top to bottom is the fit order. Each case includes its equation diagram; dependency labels show inherited and case-qualified parameters, with results beside the model."),
+      chain?.cycle ? h("div", { class: "note bad" }, "A dependency cycle was detected. Edit the case references before running a batch.") : null,
+      h("div", { class: "diagram" }, chain ? integratedCaseFlowchart(chain, summaries) : h("div", { class: "loading" }, "Loading dependencies…")));
+    main.append(flow);
+    for (const [i, c] of cases.entries()) {
+      main.append(modelEditor(caseModelRef(c.id), {
+        title: `C${i + 1} · ${c.name}`,
+        case: c,
+        description: `${(c.filters || []).length} filter${(c.filters || []).length === 1 ? "" : "s"}${(c.uses || []).length ? ` · inherits from ${(c.uses || []).length} case${(c.uses || []).length === 1 ? "" : "s"}` : ""} · one equation per line, top to bottom.`,
+      }));
+    }
+  }
+  main.append(nextBar("", "Continue to Test", "test"));
+}
+
+function projectModelRef() {
+  const p = S.project;
+  return {
+    kind: "project",
+    get model() { return S.project.model; },
+    checkUrl: `/api/projects/${p.id}/model/check`,
+    async patch(model) {
+      const updated = await api("PATCH", `/api/projects/${p.id}`, { model });
+      const current = S.project.model;
+      Object.assign(current, updated.model);
+      S.project = { ...updated, model: current };
+      return current;
+    },
+  };
+}
+
+function caseModelRef(cid) {
+  const p = S.project;
+  const current = () => S.project.cases.find((c) => c.id === cid);
+  return {
+    kind: "case", caseId: cid,
+    get model() { return current().model; },
+    get case() { return current(); },
+    checkUrl: `/api/projects/${p.id}/cases/${cid}/model/check`,
+    async patch(model) {
+      const updated = await api("PATCH", `/api/projects/${p.id}/cases/${cid}`, { model });
+      const c = current(), currentModel = c.model;
+      Object.assign(currentModel, updated.model);
+      Object.assign(c, updated, { model: currentModel });
+      return currentModel;
+    },
+  };
+}
+
+function modelEditor(ref, opts = {}) {
+  const p = S.project, model = ref.model, cols = p.merged.columns;
+  const ta = h("textarea", { class: "code", spellcheck: "false", "aria-label": `${opts.title || "Model"} equations`, rows: 14 }, model.text);
   const gutter = h("div", { class: "gutter", "aria-hidden": "true" });
   const status = h("div", {});
   const paramsBox = h("div", {});
@@ -1386,8 +1529,8 @@ function renderModel(main) {
   });
   const check = debounce(async () => {
     try {
-      const s = await api("POST", `/api/projects/${p.id}/model/check`, { text: ta.value });
-      errLine = null; S.summary = s; S.project.model.text = ta.value;
+      const s = await api("POST", ref.checkUrl, { text: ta.value });
+      errLine = null; S.summary = s;
       S.project = await api("GET", `/api/projects/${p.id}`);
       showSummary(s);
     } catch (e) {
@@ -1400,21 +1543,25 @@ function renderModel(main) {
 
   const tmplSel = h("select", { "aria-label": "Start from a template", onchange: (e) => {
     if (!e.target.value) return;
-    if (ta.value.trim() && !confirm("Replace the current model with this template?")) { e.target.value = ""; return; }
+    if (ta.value.trim() && !confirm("Replace this model with the template?")) { e.target.value = ""; return; }
     ta.value = TEMPLATES[e.target.value]; e.target.value = ""; syncGutter(); check();
   } }, h("option", { value: "" }, "Start from a template…"), Object.keys(TEMPLATES).map((k) => h("option", { value: k }, k)));
 
-  main.append(
-    stepHead("Model", "Write one equation per line. They run top to bottom, once per time step.", tmplSel),
+  const panel = h("section", { class: "panel case-model" },
+    h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, opts.title || "Model"),
+      opts.case?.fit ? h("span", { class: "tag ok" }, "fitted") : null,
+      h("span", { class: "spacer" }), tmplSel),
+    h("p", { class: "muted" }, opts.description || "Write one equation per line. They run top to bottom, once per time step."),
     h("div", { class: "grid2", style: { gridTemplateColumns: "minmax(0, 1.7fr) minmax(260px, 1fr)" } },
       h("div", {}, h("div", { class: "editor-wrap" }, gutter, ta), status),
       h("aside", { class: "panel cheats" },
         h("h3", {}, "How to write it"),
         h("dl", {},
           h("dt", {}, "name = expression"), h("dd", {}, "Calculates a value every step. Later lines can use it."),
-          h("dt", {}, "$U"), h("dd", {}, "A parameter to fit. fimufit searches for its best value."),
+          h("dt", {}, "$U"), h("dd", {}, "A parameter to fit in this case."),
           h("dt", {}, "*k"), h("dd", {}, "A fixed constant you set yourself."),
-          h("dt", {}, "Tobj = Tobj + dTobj"), h("dd", {}, "Using its own name on the right means the value from the previous step: this is how states (temperatures, levels) are written."),
+          h("dt", {}, "&C2_kUr"), h("dd", {}, "Use kUr from case 2. &C + case number + _ + variable/constant; the dependency appears in the flowchart."),
+          h("dt", {}, "Tobj = Tobj + dTobj"), h("dd", {}, "Using its own name on the right means the previous step: a state."),
           h("dt", {}, "dt"), h("dd", {}, `Time step in seconds (${p.merged.interval} for this data).`),
           h("dt", {}, "a if x > 0 else b"), h("dd", {}, "Conditions, e.g. heating on or off."),
           h("dt", {}, "exp log sqrt min max abs clip"), h("dd", {}, "Available functions, plus sin, cos, tanh, pi, sigma_sb."),
@@ -1423,48 +1570,131 @@ function renderModel(main) {
         h("div", { class: "chips" }, cols.map((c) => h("button", { class: "chip", type: "button", title: "Insert at cursor", onclick: () => {
           ta.setRangeText(c, ta.selectionStart, ta.selectionEnd, "end"); ta.focus(); syncGutter(); check();
         } }, h("span", { class: "name mono" }, c)))))),
-    h("section", { class: "panel" }, h("h2", {}, "How the model is wired"), diagramBox),
-    paramsBox,
-    nextBar("", "Continue to Test", "test"),
-  );
-  syncGutter();
-  check();
+    h("div", { class: "panel" }, h("h3", {}, "How this model is wired"), diagramBox),
+    paramsBox);
 
   function showSummary(s) {
     const notes = [];
-    if (!s.warnings.length) notes.push(h("div", { class: "note good" }, `The model reads ${s.info.inputs.filter((x) => x !== "dt").join(", ") || "no data columns"} and is compared with the measured ${s.target}.`));
+    if (!s.warnings.length) notes.push(h("div", { class: "note good" }, `This model reads ${s.info.inputs.filter((x) => x !== "dt").join(", ") || "no data columns"}${s.case_refs?.length ? ` and references ${s.case_refs.join(", ")}` : ""} and is compared with ${s.target}.`));
     s.warnings.forEach((w) => notes.push(h("div", { class: "note warn" }, w)));
     status.replaceChildren(...notes);
-    diagramBox.replaceChildren(modelDiagram(s));
-    paramsBox.replaceChildren(paramPanel(s));
+    diagramBox.replaceChildren(modelDiagram(s, { vertical: true }));
+    paramsBox.replaceChildren(paramPanel(s, ref));
   }
+  syncGutter();
+  check();
+  return panel;
 }
 
-function paramPanel(s) {
+function caseFlowchart(chain) {
+  const nodes = chain.nodes, order = chain.order;
+  if (!nodes.length) return h("p", { class: "muted" }, "Create a case to start the flowchart.");
+  const rowH = 104, boxW = 260, boxH = 48, W = 1000, H = order.length * rowH + 20;
+  const pos = {};
+  order.forEach((cid, i) => { pos[cid] = { x: 20, y: 10 + i * rowH }; });
+  const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  const groups = new Map();
+  chain.edges.forEach((e) => {
+    if (!pos[e.from] || !pos[e.to]) return;
+    const key = `${e.from}->${e.to}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(e);
+  });
+  let edges = "", boxes = "";
+  // One arrow per case pair; all inherited/qualified parameters on that arrow
+  // are listed together so parallel edges never become an unreadable pile.
+  groups.forEach((group) => {
+    const A = pos[group[0].from], B = pos[group[0].to];
+    const parameterOnly = group.every((e) => e.kind === "parameter");
+    const dashed = parameterOnly ? " stroke-dasharray=\"5 3\"" : "";
+    const x = A.x + boxW / 2;
+    edges += `<path d="M${x},${A.y + boxH} C${x},${A.y + boxH + 30} ${x},${B.y - 30} ${x},${B.y}" fill="none" stroke="var(--ink-3)" stroke-width="1.5"${dashed} marker-end="url(#casearr)"/>`;
+    const label = [...new Set(group.map((e) => e.kind === "parameter" ? e.ref : "inherits"))].join(" · ");
+    edges += `<text x="${A.x + boxW + 18}" y="${(A.y + B.y) / 2 + boxH / 2}" font-size="11" style="fill:var(--model)">${esc(label)}</text>`;
+  });
+  nodes.forEach((n) => {
+    if (!pos[n.id]) return;
+    const { x, y } = pos[n.id];
+    boxes += `<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="5" fill="var(--sheet)" stroke="${n.stale ? "var(--bad)" : n.fitted ? "var(--model)" : "var(--ink-2)"}" stroke-width="${n.fitted || n.stale ? 2.5 : 1.5}"/>`;
+    boxes += `<text x="${x + 10}" y="${y + 18}" font-size="12" font-weight="700">C${n.number} · ${esc(n.name)}</text>`;
+    const label = [n.target, n.params.length ? `$ ${n.params.join(", ")}` : "", n.filters ? `${n.filters} filter${n.filters > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
+    if (label) boxes += `<text x="${x + 10}" y="${y + 36}" font-size="11" style="fill:var(--ink-2)">${esc(label)}</text>`;
+    if (n.stale) boxes += `<text x="${x + 10}" y="${y + 45}" font-size="10" style="fill:var(--bad)">stale — refit required</text>`;
+  });
+  const svg = `<svg viewBox="0 0 ${W} ${H}" style="max-height:${H}px" role="img" aria-label="Vertical case dependency flowchart">
+    <defs><marker id="casearr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--ink-3)"/></marker></defs>
+    ${edges}${boxes}</svg>`;
+  return h("div", {}, h("div", { html: svg }), h("p", { class: "legend-inline" },
+    h("span", {}, "Solid: inherited case · dashed: &C case-qualified parameter · labels list every connected parameter")));
+}
+
+function integratedCaseFlowchart(chain, summaries) {
+  const byId = Object.fromEntries(chain.nodes.map((n) => [n.id, n]));
+  return h("div", { class: "integrated-flow" },
+    h("section", { class: "integrated-case-chain" },
+      h("h3", {}, "Case order and parameter dependencies"),
+      caseFlowchart(chain)),
+    chain.order.map((cid, index) => {
+    const node = byId[cid], summary = summaries[cid];
+    const incoming = chain.edges.filter((e) => e.to === cid);
+    const dependencies = incoming.map((e) => {
+      const source = byId[e.from];
+      return e.kind === "parameter" ? `${e.ref} from C${source?.number || "?"}` : `inherits ${source?.name || e.from}`;
+    });
+    return h("section", { class: "flow-case" },
+      h("div", { class: "row center" },
+        h("h3", {}, `C${node.number} · ${node.name}`),
+        node.stale ? h("span", { class: "tag bad" }, "stale") : null,
+        node.fitted ? h("span", { class: "tag ok" }, "fitted") : null),
+      dependencies.length
+        ? h("p", { class: "muted flow-dependencies" }, `Depends on: ${dependencies.join(" · ")}`)
+        : h("p", { class: "muted flow-dependencies" }, "Starting case"),
+      h("div", { class: "flow-case-grid" },
+        h("div", { class: "flow-equation-diagram" }, summary
+          ? modelDiagram(summary, { vertical: true })
+          : h("div", { class: "note bad" }, "This model could not be loaded.")),
+        h("aside", { class: "flow-results" },
+          h("h4", {}, "Results / parameters"),
+          summary ? [
+            h("div", { class: "flow-params" }, Object.entries(summary.params).map(([k, v]) =>
+              h("div", {}, h("code", {}, "$" + k), h("span", {}, ` = ${fmt(v.value, 4)}`)))),
+            h("div", { class: "flow-params" }, Object.entries(summary.fixed).map(([k, v]) =>
+              h("div", {}, h("code", {}, "*" + k), h("span", {}, ` = ${fmt(v, 4)}`)))),
+            summary.case_refs?.length ? h("p", { class: "muted" }, `References: ${summary.case_refs.join(", ")}`) : null,
+          ] : null)),
+      index < chain.order.length - 1 ? h("div", { class: "flow-connector", "aria-hidden": "true" }, "↓ fit order") : null);
+  }));
+}
+
+function paramPanel(s, ref) {
   const p = S.project;
+  const model = ref.model;
+  const linked = new Set(ref.kind === "case" && S.caseChain
+    ? (S.caseChain.nodes.find((n) => n.id === ref.caseId)?.linked_params || []) : []);
   const targetSel = h("select", { onchange: async (e) => {
-    S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { target: e.target.value } }); updateRail();
-  } }, s.targets.map((t) => h("option", { value: t, selected: t === (p.model.target || s.target) }, t)));
+    await ref.patch({ target: e.target.value }); updateRail();
+  } }, s.targets.map((t) => h("option", { value: t, selected: t === (model.target || s.target) }, t)));
   const save = debounce(async () => {
-    S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params: S.project.model.params, fixed: S.project.model.fixed, initial: S.project.model.initial } });
+    await ref.patch({ params: model.params, fixed: model.fixed, initial: model.initial });
     updateRail();
   }, 400);
   const num = (obj, key, ph) => h("input", { type: "number", step: "any", value: obj[key] ?? "", placeholder: ph || "",
     onchange: (e) => { obj[key] = e.target.value === "" ? null : +e.target.value; save(); } });
-  const params = p.model.params;
+  const params = model.params = model.params || {};
   Object.keys(s.params).forEach((k) => { params[k] = params[k] || { ...s.params[k] }; });
-  const fixed = p.model.fixed = p.model.fixed || {};
-  const initial = p.model.initial = p.model.initial || {};
+  const fixed = model.fixed = model.fixed || {};
+  const initial = model.initial = model.initial || {};
   return h("section", { class: "panel param-table" },
     h("h2", {}, "Parameters"),
     s.targets.length ? h("label", { class: "field", style: { maxWidth: "24rem", marginBottom: "1rem" } },
       h("span", {}, "Make the model match this measured column"), targetSel) : null,
     Object.keys(s.params).length ? [
-      h("p", { class: "muted" }, "Give each parameter a starting guess and the range where its real value must lie. A wide but physically sensible range works best."),
+      h("p", { class: "muted" }, "Give each parameter a starting guess and the range where its real value must lie. Linked parameters are shared with another case."),
       h("div", { class: "table-scroll" }, h("table", { class: "data" },
         h("thead", {}, h("tr", {}, h("th", {}, "Parameter"), h("th", {}, "Starting guess"), h("th", {}, "Lowest"), h("th", {}, "Highest"), h("th", {}, "Fit it"))),
-        h("tbody", {}, Object.keys(s.params).map((k) => h("tr", {},
-          h("td", {}, h("code", {}, "$" + k)), h("td", {}, num(params[k], "value")), h("td", {}, num(params[k], "lo", "min")),
+        h("tbody", {}, Object.keys(s.params).map((k) => h("tr", { class: linked.has(k) ? "linked" : "" },
+          h("td", {}, h("code", {}, "$" + k), linked.has(k) ? h("span", { class: "tag linked" }, "linked") : null),
+          h("td", {}, num(params[k], "value")), h("td", {}, num(params[k], "lo", "min")),
           h("td", {}, num(params[k], "hi", "max")),
           h("td", {}, h("input", { type: "checkbox", checked: params[k].fit !== false, "aria-label": `Fit ${k}`,
             onchange: (e) => { params[k].fit = e.target.checked; save(); } }))))))),
@@ -1477,8 +1707,9 @@ function paramPanel(s) {
       h("div", { class: "row" }, s.no_initial.map((k) => h("label", { class: "field" }, h("span", {}, k), num(initial, k, "1.0"))))] : null);
 }
 
-function modelDiagram(s) {
-  // layered layout: data inputs | equations by dependency depth; states loop back on themselves
+function modelDiagram(s, opts = {}) {
+  // Layered layout; vertical mode rotates the dataflow to top-to-bottom.
+  const vertical = !!opts.vertical;
   const outputs = s.info.outputs, inputs = s.info.inputs.filter((x) => x !== "dt");
   const deps = {};
   outputs.forEach((o) => { deps[o] = []; });
@@ -1500,11 +1731,17 @@ function modelDiagram(s) {
   const L = Object.keys(layers).map(Number).sort((a, b) => a - b);
   const colW = 170, rowH = 58, boxW = 132, boxH = 34;
   const maxRows = Math.max(...L.map((l) => layers[l].length));
-  const W = L.length * colW + 20, H = maxRows * rowH + 40;
+  const W = vertical ? maxRows * colW + 40 : L.length * colW + 20;
+  const H = vertical ? L.length * rowH + 40 : maxRows * rowH + 40;
   const pos = {};
   L.forEach((l, ci) => layers[l].forEach((n, ri) => {
-    const off = (maxRows - layers[l].length) * rowH / 2;
-    pos[n] = { x: 10 + ci * colW, y: 20 + off + ri * rowH };
+    if (vertical) {
+      const off = (maxRows - layers[l].length) * colW / 2;
+      pos[n] = { x: 20 + off + ri * colW, y: 10 + ci * rowH };
+    } else {
+      const off = (maxRows - layers[l].length) * rowH / 2;
+      pos[n] = { x: 10 + ci * colW, y: 20 + off + ri * rowH };
+    }
   }));
   const params = {};
   s.edges.forEach(([a, b]) => { if (s.info.fit.includes(a) || s.info.fixed.includes(a)) (params[b] = params[b] || []).push((s.info.fit.includes(a) ? "$" : "*") + a); });
@@ -1517,11 +1754,18 @@ function modelDiagram(s) {
       return;
     }
     const A = pos[a], B = pos[b];
-    const x1 = A.x + boxW, y1 = A.y + boxH / 2, x2 = B.x, y2 = B.y + boxH / 2;
-    const back = !forward(a, b) || x2 <= x1;
-    edges += back
-      ? `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${B.y + boxH}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr)"/>`
-      : `<path d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2 - 2},${y2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#arr)"/>`;
+    if (vertical) {
+      const back = !forward(a, b) || B.y <= A.y;
+      edges += back
+        ? `<path d="M${A.x + boxW},${A.y + boxH / 2} L${A.x + boxW + 22},${A.y + boxH / 2} L${A.x + boxW + 22},${B.y + boxH / 2} L${B.x + boxW},${B.y + boxH / 2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr)"/>`
+        : `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${A.y + boxH + 24} ${B.x + boxW / 2},${B.y - 24} ${B.x + boxW / 2},${B.y}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#arr)"/>`;
+    } else {
+      const x1 = A.x + boxW, y1 = A.y + boxH / 2, x2 = B.x, y2 = B.y + boxH / 2;
+      const back = !forward(a, b) || x2 <= x1;
+      edges += back
+        ? `<path d="M${A.x + boxW / 2},${A.y + boxH} C${A.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${H - 4} ${B.x + boxW / 2},${B.y + boxH}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr)"/>`
+        : `<path d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2 - 2},${y2}" fill="none" stroke="var(--ink-3)" stroke-width="1.2" marker-end="url(#arr)"/>`;
+    }
   });
   const esc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   [...inputs, ...outputs].forEach((n) => {
@@ -1544,11 +1788,13 @@ function modelDiagram(s) {
 
 // ------------------------------------------------------------------ shared: simulation chart
 function drawSim(el, r, opts = {}) {
-  const c = r.chart, tgt = r.target, split = r.split_time;
+  const c = r.chart, tgt = r.target, split = r.split_time, caseView = !!r.case;
   const traces = [
     { x: c.x, y: c.series.__measured, name: `measured ${tgt}`, type: "scattergl", mode: "markers", marker: { size: 3.5, color: css("--measured") }, yaxis: "y" },
-    { x: c.x, y: c.series[tgt], name: `model ${tgt}`, type: "scattergl", mode: "lines", line: { width: 2.2, color: css("--model") }, yaxis: "y" },
-    { x: c.x, y: c.series.__residual, name: "measured − model", type: "scattergl", mode: "lines", line: { width: 1, color: css("--ink-2") }, yaxis: "y2" },
+    { x: c.x, y: c.series[tgt], name: `model ${tgt}`, type: "scattergl", mode: caseView ? "markers" : "lines",
+      line: { width: 2.2, color: css("--model") }, ...(caseView ? { marker: { size: 3, color: css("--model") } } : {}), connectgaps: false, yaxis: "y" },
+    { x: c.x, y: c.series.__residual, name: "measured − model", type: "scattergl", mode: caseView ? "markers" : "lines",
+      line: { width: 1, color: css("--ink-2") }, ...(caseView ? { marker: { size: 2, color: css("--ink-2") } } : {}), connectgaps: false, yaxis: "y2" },
   ];
   if (opts.compare) traces.splice(1, 0, { x: opts.compare.chart.x, y: opts.compare.chart.series[tgt], name: "before fit",
     type: "scattergl", mode: "lines", line: { width: 1.4, color: css("--ink-3"), dash: "dot" }, yaxis: "y" });
@@ -1578,8 +1824,10 @@ function metricCards(m, label = "") {
 }
 
 // ------------------------------------------------------------------ step 3: test
-function renderTest(main) {
+function testInterface(main, case_ = null, opts = {}) {
   const p = S.project;
+  const model = case_ ? case_.model : p.model;
+  const linked = caseLinkedParams(case_);
   if (!p.merged) { main.append(stepHead("Test", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
   const chart = h("div", { class: "plot tall" }, h("div", { class: "loading" }, "Running the model…"));
   const metricsBox = h("div", {}), checks = h("div", {});
@@ -1591,7 +1839,9 @@ function renderTest(main) {
 
   const run = debounce(async (params) => {
     try {
-      const r = await api("POST", `/api/projects/${p.id}/simulate`, { mode: "free", part: "all", params });
+      const body = { mode: case_ ? "ahead" : "free", horizon: case_ ? 1 : 12, part: "all", params };
+      if (case_) body.case = case_.id;
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, body);
       last = r;
       drawSim(chart, r);
       metricsBox.replaceChildren(metricCards(r.metrics_train, "fit period: "));
@@ -1601,7 +1851,7 @@ function renderTest(main) {
         extraSel.hidden = !extraSel.options.length;
       }
       drawExtra();
-      if (!p.model.tested) { p.model.tested = true; api("PATCH", `/api/projects/${p.id}`, { model: { tested: true } }).then((q) => { S.project = q; updateRail(); }); }
+      if (!case_ && !p.model.tested) { p.model.tested = true; api("PATCH", `/api/projects/${p.id}`, { model: { tested: true } }).then((q) => { S.project = q; updateRail(); }); }
     } catch (e) {
       chart.replaceChildren(h("div", { class: "note bad" }, e.message, " ", h("a", { href: `#/p/${p.id}/model` }, "Go to Model")));
     }
@@ -1621,7 +1871,7 @@ function renderTest(main) {
   updSplit();
 
   // manual tuning sliders: the fastest way to build intuition for what each parameter does
-  const params = p.model.params || {};
+  const params = model.params || {};
   const current = {};
   const sliders = Object.entries(params).map(([k, v]) => {
     current[k] = v.value;
@@ -1633,16 +1883,22 @@ function renderTest(main) {
     const range = h("input", { type: "range", min: 0, max: 1000, value: toPos(v.value), "aria-label": `${k} value` });
     range.addEventListener("input", () => { const x = +fromPos(+range.value).toPrecision(4); box.value = x; current[k] = x; run({ ...current }); });
     box.addEventListener("change", () => { current[k] = +box.value; range.value = toPos(+box.value); run({ ...current }); });
-    return h("div", { class: "slider" }, h("b", {}, "$" + k), range, box);
+    return h("div", { class: "slider" + (linked.has(k) ? " linked" : "") },
+      h("b", {}, "$" + k, linked.has(k) ? h("span", { class: "tag linked" }, "linked") : null), range, box);
   });
   const keep = h("button", { class: "ghost", onclick: async () => {
-    for (const [k, v] of Object.entries(current)) p.model.params[k].value = v;
-    S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params: p.model.params } });
+    for (const [k, v] of Object.entries(current)) model.params[k].value = v;
+    if (case_) {
+      await api("PATCH", `/api/projects/${p.id}/cases/${case_.id}`, { model: { params: model.params } });
+      S.project = await api("GET", `/api/projects/${p.id}`);
+    } else {
+      S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params: model.params } });
+    }
     toast("Saved as starting guesses");
   } }, "Use these as starting guesses");
 
   main.append(
-    stepHead("Test", "The model runs over your data with the starting guesses. It does not need to fit yet; check that it runs, reacts sensibly and stays in a believable range."),
+    opts.embedded ? h("h2", {}, `Test · ${case_.name}`) : stepHead("Test", "The model runs over your data with the starting guesses. It does not need to fit yet; check that it runs, reacts sensibly and stays in a believable range."),
     h("section", { class: "panel" },
       h("div", { class: "split-range" }, h("label", { class: "field" }, h("span", {}, "Data used for fitting (the rest is kept aside to test the result)"), splitIn), splitLbl),
       metricsBox, chart,
@@ -1652,9 +1908,25 @@ function renderTest(main) {
       h("section", { class: "panel" }, h("h2", {}, "Try values by hand"),
         sliders.length ? [h("p", { class: "muted" }, "Drag to see what each parameter does. The chart updates as you go."), h("div", { class: "sliders" }, sliders),
           h("div", { class: "row", style: { marginTop: "1rem" } }, keep)] : h("p", { class: "muted" }, "No parameters to tune."))),
-    nextBar("Close enough is fine: the fit does the rest.", "Continue to Fit", "fit"),
+    opts.embedded ? null : nextBar("Close enough is fine: the fit does the rest.", "Continue to Fit", "fit"),
   );
   run();
+}
+
+async function renderTest(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Test", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const cases = p.cases || [];
+  if (!cases.length) { testInterface(main); return; }
+  try { S.caseChain = await api("GET", `/api/projects/${p.id}/cases/chain`); }
+  catch (e) { toast(e.message, true); }
+  main.append(stepHead("Test", "Each case gets its own starting guesses, graph, checks, and results. Data flows from raw outliers → project filters → case filters. Filtered cases use one-step-ahead checks; linked parameters are highlighted."));
+  for (const c of cases) {
+    const box = h("section", { class: "panel case-test" });
+    main.append(box);
+    testInterface(box, c, { embedded: true });
+  }
+  main.append(nextBar("Close enough is fine: the fit does the rest.", "Continue to Fit", "fit"));
 }
 
 function testChecks(r) {
@@ -1675,32 +1947,37 @@ function testChecks(r) {
 const METHOD_NAMES = { differential_evolution: "Global search", least_squares: "Least squares", "Nelder-Mead": "Nelder–Mead",
   Powell: "Powell", "L-BFGS-B": "L-BFGS-B", evolver: "mufit Evolver", grid: "Grid search" };
 
-function renderFit(main) {
+function fitInterface(main, case_ = null, opts = {}) {
   const p = S.project;
+  const model = case_ ? case_.model : p.model;
+  const scope = case_ ? case_.id : "project";
+  const linked = caseLinkedParams(case_);
+  let before = null, pollTimer = null;
   if (!p.merged) { main.append(stepHead("Fit", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
   const methods = (S.info && S.info.methods) || { differential_evolution: "" };
   const order = ["differential_evolution", "least_squares", "Nelder-Mead", "Powell", "L-BFGS-B", "evolver", "grid"].filter((m) => methods[m]);
   const chosen = localStorage.getItem("fimufit.method") || "differential_evolution";
   const methodBox = h("div", { class: "methods", role: "radiogroup", "aria-label": "Fitting method" }, order.map((m) => h("label", { class: "method" },
-    h("input", { type: "radio", name: "method", value: m, checked: m === chosen }),
+    h("input", { type: "radio", name: `${scope}:method`, value: m, checked: m === chosen }),
     h("strong", {}, METHOD_NAMES[m] || m, m === "differential_evolution" ? h("span", { class: "tag ok", style: { marginLeft: ".4rem" } }, "start here") : null),
     h("small", {}, methods[m]))));
   const seg = (name, opts, val) => h("div", { class: "segmented", role: "radiogroup" }, opts.map(([v, l]) => h("label", {},
     h("input", { type: "radio", name, value: v, checked: String(val) === String(v) }), l)));
-  const effort = seg("effort", [["30", "Quick"], ["100", "Normal"], ["300", "Thorough"]], localStorage.getItem("fimufit.effort") || "100");
+  const effort = seg(`${scope}:effort`, [["30", "Quick"], ["100", "Normal"], ["300", "Thorough"]], localStorage.getItem("fimufit.effort") || "100");
   const metric = h("select", {}, [["rmse", "RMSE: punishes big misses"], ["mae", "Mean absolute error: robust to outliers"],
     ["sae", "Sum of absolute errors (original mufit)"], ["sse", "Sum of squared errors"]].map(([v, l]) => h("option", { value: v }, l)));
-  const mode = seg("fitmode", [["free", "Free simulation"], ["ahead", "Short-term prediction"]], "free");
-  const horizon = h("input", { type: "number", min: 1, value: 12, style: { width: "5rem" } });
-  const horizonRow = h("label", { class: "field", hidden: true }, h("span", {}, `Steps ahead (1 step = ${fmtDuration(p.merged.interval)})`), horizon);
-  mode.addEventListener("change", () => { horizonRow.hidden = $("input[name=fitmode]:checked", mode).value !== "ahead"; });
+  const defaultFitMode = case_ ? "ahead" : "free";
+  const mode = seg(`${scope}:fitmode`, [["free", "Free simulation"], ["ahead", "Short-term prediction"]], defaultFitMode);
+  const horizon = h("input", { type: "number", min: 1, value: case_ ? 1 : 12, style: { width: "5rem" } });
+  const horizonRow = h("label", { class: "field", hidden: defaultFitMode !== "ahead" }, h("span", {}, `Steps ahead (1 step = ${fmtDuration(p.merged.interval)})`), horizon);
+  mode.addEventListener("change", () => { horizonRow.hidden = $(`input[name="${scope}:fitmode"]:checked`, mode).value !== "ahead"; });
 
-  const params = p.model.params || {};
+  const params = model.params || {};
   const boundsTable = h("table", { class: "data" },
     h("thead", {}, h("tr", {}, ["Fit", "Parameter", "Lowest", "Starting value", "Highest"].map((x) => h("th", {}, x)))),
-    h("tbody", {}, Object.entries(params).map(([k, v]) => h("tr", {},
+    h("tbody", {}, Object.entries(params).map(([k, v]) => h("tr", { class: linked.has(k) ? "linked" : "" },
       h("td", {}, h("input", { type: "checkbox", checked: v.fit !== false, "aria-label": `Fit ${k}`, onchange: (e) => { v.fit = e.target.checked; } })),
-      h("td", {}, h("code", {}, "$" + k)),
+      h("td", {}, h("code", {}, "$" + k), linked.has(k) ? h("span", { class: "tag linked" }, "linked") : null),
       h("td", {}, h("input", { type: "number", step: "any", value: v.lo ?? "", onchange: (e) => { v.lo = e.target.value === "" ? null : +e.target.value; } })),
       h("td", {}, h("input", { type: "number", step: "any", value: v.value ?? "", onchange: (e) => { v.value = +e.target.value; } })),
       h("td", {}, h("input", { type: "number", step: "any", value: v.hi ?? "", onchange: (e) => { v.hi = e.target.value === "" ? null : +e.target.value; } }))))));
@@ -1710,7 +1987,7 @@ function renderFit(main) {
   const startBtn = h("button", { onclick: start }, "Start fitting");
 
   main.append(
-    stepHead("Fit", "fimufit tries many parameter values and keeps the set where the model follows the measurements best. Only the fit period is used; the test period stays unseen."),
+    opts.embedded ? h("h2", {}, `Fit · ${case_.name}`) : stepHead("Fit", "fimufit tries many parameter values and keeps the set where the model follows the measurements best. Only the fit period is used; the test period stays unseen."),
     h("section", { class: "panel" }, h("h2", {}, "Method"), methodBox,
       h("div", { class: "row", style: { marginTop: "1rem" } },
         h("label", { class: "field" }, h("span", {}, "Effort"), effort),
@@ -1720,18 +1997,23 @@ function renderFit(main) {
       h("div", { class: "row", style: { marginTop: "1rem" } }, startBtn)),
     runBox, resultBox);
 
-  if (p.fit) showResult(p.fit);
+  const existingFit = case_ ? case_.fit : p.fit;
+  if (existingFit) showResult(existingFit);
 
   async function start() {
-    const method = $("input[name=method]:checked", methodBox).value;
-    const eff = $("input[name=effort]:checked", effort).value;
+    const method = $(`input[name="${scope}:method"]:checked`, methodBox).value;
+    const eff = $(`input[name="${scope}:effort"]:checked`, effort).value;
     localStorage.setItem("fimufit.method", method); localStorage.setItem("fimufit.effort", eff);
     try {
-      S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params } });
-      const before = await api("POST", `/api/projects/${p.id}/simulate`, { mode: "free", part: "all" });
-      const job = await api("POST", `/api/projects/${p.id}/fit`, { method, metric: metric.value, maxiter: +eff,
-        mode: $("input[name=fitmode]:checked", mode).value, horizon: +horizon.value });
-      S.before = before;
+      if (case_) await api("PATCH", `/api/projects/${p.id}/cases/${case_.id}`, { model: { params } });
+      else S.project = await api("PATCH", `/api/projects/${p.id}`, { model: { params } });
+      const fitMode = $(`input[name="${scope}:fitmode"]:checked`, mode).value;
+      const fitHorizon = +horizon.value;
+      const simBody = { mode: fitMode, horizon: fitHorizon, part: "all" };
+      if (case_) simBody.case = case_.id;
+      before = await api("POST", `/api/projects/${p.id}/simulate`, simBody);
+      const job = await api("POST", case_ ? `/api/projects/${p.id}/cases/${case_.id}/fit` : `/api/projects/${p.id}/fit`,
+        { method, metric: metric.value, maxiter: +eff, mode: fitMode, horizon: fitHorizon });
       watch(job.id);
     } catch (e) { toast(e.message, true); }
   }
@@ -1748,7 +2030,7 @@ function renderFit(main) {
     runBox.replaceChildren(h("div", { class: "row center" }, h("h2", { style: { margin: 0 } }, "Fitting…"), h("span", { class: "spacer" }), cancel), bar, line, conv, ptab);
     const tick = async () => {
       let j;
-      try { j = await api("GET", `/api/jobs/${jid}`); } catch (e) { clearInterval(S.pollTimer); toast(e.message, true); return; }
+      try { j = await api("GET", `/api/jobs/${jid}`); } catch (e) { clearInterval(pollTimer); toast(e.message, true); return; }
       line.replaceChildren(
         h("span", {}, "Tries ", h("b", {}, j.evals.toLocaleString())),
         h("span", {}, "Best error ", h("b", {}, fmt(j.best, 4))),
@@ -1758,7 +2040,7 @@ function renderFit(main) {
       ptab.replaceChildren(h("table", { class: "data" }, h("tbody", {}, Object.entries(j.params || {}).map(([k, v]) =>
         h("tr", {}, h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" }, fmt(v, 5)))))));
       if (j.status !== "running") {
-        clearInterval(S.pollTimer);
+        clearInterval(pollTimer);
         startBtn.disabled = false;
         bar.classList.remove("indeterminate"); bar.firstChild.style.width = "100%";
         runBox.querySelector("h2").textContent = j.status === "error" ? "Fit failed" : j.status === "cancelled" ? "Stopped" : "Done";
@@ -1769,13 +2051,14 @@ function renderFit(main) {
         showResult(j.result, true);
       }
     };
-    clearInterval(S.pollTimer);
-    S.pollTimer = setInterval(tick, 700);
+    clearInterval(pollTimer);
+    pollTimer = setInterval(tick, 700);
+    (S.pollTimers = S.pollTimers || new Set()).add(pollTimer);
     tick();
   }
 
   async function showResult(res, fresh) {
-    const pr = S.project.model.params;
+    const pr = model.params;
     const atBound = new Set(res.at_bound || []);
     const chart = h("div", { class: "plot tall" }, h("div", { class: "loading" }, "Running the fitted model…"));
     const metricsBox = h("div", {});
@@ -1801,17 +2084,19 @@ function renderFit(main) {
       h("section", { class: "panel" }, h("h2", {}, "How well is each parameter pinned down?"),
         h("p", { class: "muted" }, "Error when one parameter is changed and the others are kept at their fitted value. A sharp valley means the data clearly determines it; a flat line means it barely matters, or another parameter can make up for it."),
         sweepBox),
-      nextBar("", "Continue to Predict", "predict"));
+      opts.embedded ? null : nextBar("", "Continue to Results", "results"));
     try {
-      const r = await api("POST", `/api/projects/${p.id}/simulate`, { mode: "free", part: "all" });
-      drawSim(chart, r, { compare: fresh ? S.before : null });
+      const body = { mode: res.mode || "free", horizon: res.horizon || 12, part: "all" };
+      if (case_) body.case = case_.id;
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, body);
+      drawSim(chart, r, { compare: fresh ? before : null });
       metricsBox.replaceChildren(
         h("h3", {}, "Fit period"), metricCards(r.metrics_train),
         h("h3", {}, "Test period (not used for fitting)"), metricCards(r.metrics_test),
         r.metrics_test.rmse > 2 * r.metrics_train.rmse ? h("div", { class: "note warn" }, h("p", {}, "The model does much worse on the test period. It may be fitting noise (too many parameters) or the test period behaves differently.")) : null);
     } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); }
     try {
-      const sw = await api("POST", `/api/projects/${p.id}/sweep`, {});
+      const sw = await api("POST", case_ ? `/api/projects/${p.id}/cases/${case_.id}/sweep` : `/api/projects/${p.id}/sweep`, {});
       sweepBox.replaceChildren(...Object.entries(sw).map(([k, s]) => {
         const el = h("div", { class: "plot short" });
         setTimeout(() => draw(el, [{ x: s.x, y: s.y, mode: "lines", line: { color: css("--model"), width: 2 } }], {
@@ -1822,6 +2107,211 @@ function renderFit(main) {
       }));
     } catch (e) { sweepBox.replaceChildren(h("div", { class: "note bad" }, e.message)); }
   }
+}
+
+function batchFitPanel(chain) {
+  const mode = h("select", { "aria-label": "Batch fit mode" },
+    h("option", { value: "chronological" }, "Chronological · one at a time"),
+    h("option", { value: "parallel" }, "Parallel · dependency-aware"));
+  const methods = Object.keys(METHOD_NAMES).filter((m) => !S.info || S.info.methods[m]);
+  const method = h("select", { "aria-label": "Batch fitting method" },
+    methods.map((m) => h("option", { value: m }, METHOD_NAMES[m] || m)));
+  method.value = localStorage.getItem("fimufit.method") || "least_squares";
+  if (!methods.includes(method.value)) method.value = methods[0];
+  const fitType = h("select", { "aria-label": "Batch fit type" },
+    h("option", { value: "ahead" }, "One-step ahead · recommended for filtered cases"),
+    h("option", { value: "free" }, "Free simulation"));
+  const status = h("div", { class: "batch-status" });
+  const run = h("button", { onclick: () => runBatchFit(chain, mode.value, method.value, status, run, fitType.value) }, "Run all cases");
+  return h("section", { class: "panel batch-fit" },
+    h("h2", {}, "Batch fitting"),
+    h("p", { class: "muted" }, "Chronological runs one case at a time in dependency order. Parallel starts independent cases together and queues each dependent when its dependencies finish. One-step ahead avoids integrating across gaps left by case filters."),
+    h("div", { class: "row" },
+      h("label", { class: "field" }, h("span", {}, "Mode"), mode),
+      h("label", { class: "field" }, h("span", {}, "Method"), method),
+      h("label", { class: "field" }, h("span", {}, "Fit for"), fitType), run),
+    status);
+}
+
+async function runBatchFit(chain, mode, method, statusBox, runButton, fitType = "ahead") {
+  const p = S.project;
+  if (!chain?.order?.length) return toast("No cases to fit", true);
+  if (chain.cycle) {
+    statusBox.replaceChildren(h("div", { class: "note bad" },
+      "A dependency cycle prevents batch fitting. Remove the circular case reference first."));
+    return;
+  }
+  const pending = new Set(chain.order), completed = new Set(), running = new Map();
+  const rows = {};
+  let failed = false, finished = false;
+  statusBox.replaceChildren(...chain.order.map((cid) => {
+    const c = p.cases.find((x) => x.id === cid);
+    const row = h("div", { class: "row center batch-case" },
+      h("span", {}, `C${c ? p.cases.indexOf(c) + 1 : "?"} · ${c?.name || cid}`),
+      h("span", { class: "spacer" }), h("span", { class: "tag" }, "waiting"));
+    rows[cid] = row;
+    return row;
+  }));
+  runButton.disabled = true;
+  const setStatus = (cid, text, kind = "") => {
+    const tag = rows[cid].querySelector(".tag");
+    tag.textContent = text;
+    tag.className = `tag ${kind}`;
+  };
+  const dependencies = (cid) => new Set(chain.edges.filter((e) => e.to === cid).map((e) => e.from));
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
+    runButton.disabled = false;
+    try { S.project = await api("GET", `/api/projects/${p.id}`); }
+    catch (e) { toast(e.message, true); }
+    toast(failed ? "Batch finished with errors" : "Batch fitting complete", failed);
+    updateRail();
+  };
+  const pump = () => {
+    if (finished) return;
+    if (failed) {
+      // Let already-running independent jobs finish, but never start dependents.
+      if (!running.size) finish();
+      return;
+    }
+    if (mode === "chronological" && running.size) return;
+    const ready = chain.order.filter((cid) => pending.has(cid) && !running.has(cid) &&
+      [...dependencies(cid)].every((dep) => completed.has(dep)));
+    // Chronological means exactly one active case, including independent roots.
+    const toStart = mode === "chronological" ? ready.slice(0, 1) : ready;
+    for (const cid of toStart) {
+      pending.delete(cid);
+      running.set(cid, "starting");
+      setStatus(cid, "starting");
+      void startCase(cid);
+    }
+    if (!running.size) {
+      if (!pending.size) finish();
+      else {
+        // A malformed or externally changed graph must not leave a spinner forever.
+        failed = true;
+        statusBox.append(h("div", { class: "note bad" },
+          "The batch cannot continue because a dependency is missing or still unresolved."));
+        finish();
+      }
+    }
+  };
+  const startCase = async (cid) => {
+    try {
+      const job = await api("POST", `/api/projects/${p.id}/cases/${cid}/fit`,
+        { method, maxiter: 20, mode: fitType, horizon: fitType === "ahead" ? 1 : 12 });
+      if (finished) return;
+      running.set(cid, job.id);
+      setStatus(cid, "running");
+      void poll(cid, job.id);
+    } catch (e) {
+      if (finished) return;
+      failed = true;
+      running.delete(cid);
+      setStatus(cid, "error", "bad");
+      rows[cid].title = e.message;
+      pump();
+    }
+  };
+  const poll = async (cid, jid) => {
+    try {
+      const j = await api("GET", `/api/jobs/${jid}`);
+      if (finished) return;
+      if (j.status === "running") {
+        setStatus(cid, `running · ${j.evals}`);
+        setTimeout(() => void poll(cid, jid), 400);
+        return;
+      }
+      running.delete(cid);
+      if (j.status === "done") {
+        completed.add(cid);
+        setStatus(cid, "done", "ok");
+      } else {
+        failed = true;
+        setStatus(cid, j.status, "bad");
+        rows[cid].title = j.error || `Fit ${j.status}`;
+      }
+      pump();
+    } catch (e) {
+      if (finished) return;
+      failed = true;
+      running.delete(cid);
+      setStatus(cid, "error", "bad");
+      rows[cid].title = e.message;
+      pump();
+    }
+  };
+  pump();
+}
+
+async function renderFit(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Fit", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const cases = p.cases || [];
+  if (!cases.length) { fitInterface(main); return; }
+  try { S.caseChain = await api("GET", `/api/projects/${p.id}/cases/chain`); }
+  catch (e) { toast(e.message, true); }
+  main.append(stepHead("Fit", "One fit interface per case, in a vertical scroll. Data flows from raw outliers → project filters → case filters. Interrelated parameters are highlighted; run each case when you are ready."),
+    S.caseChain ? batchFitPanel(S.caseChain) : null);
+  for (const c of cases) {
+    const box = h("section", { class: "panel case-fit" });
+    main.append(box);
+    fitInterface(box, c, { embedded: true });
+  }
+  main.append(nextBar("", "Continue to Results", "results"));
+}
+
+async function renderResults(main) {
+  const p = S.project;
+  if (!p.merged) { main.append(stepHead("Results", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const cases = p.cases || [];
+  const targets = cases.length
+    ? cases.map((c, i) => ({ id: c.id, name: c.name, number: i + 1 }))
+    : [{ id: null, name: "Project model", number: null }];
+  const chart = h("div", { class: "plot tall" }, h("div", { class: "loading" }, "Running all models…"));
+  const paramsBox = h("div", { class: "table-scroll" });
+  const inputNote = h("p", { class: "muted" }, "Click legend entries to toggle input data, measured traces, and intermediate model outputs. Case traces are points, so filtered gaps are not interpolated.");
+  main.append(
+    stepHead("Results", "All cases, parameters, and simulations in one interactive chart."),
+    h("section", { class: "panel" }, h("h2", {}, "Combined chart"), inputNote, chart),
+    h("section", { class: "panel" }, h("h2", {}, "Parameters by case"), paramsBox));
+  try {
+    const merged = await api("GET", `/api/projects/${p.id}/merged`);
+    const simulations = await Promise.all(targets.map(async (target) => {
+      const body = { mode: "free", part: "all" };
+      if (target.id) body.case = target.id;
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, body);
+      return { ...target, r };
+    }));
+    const traces = [];
+    Object.entries(merged.chart.series).forEach(([name, values], i) => {
+      traces.push({ x: merged.chart.x, y: values, name: `input · ${name}`, type: "scattergl", mode: "lines",
+        line: { width: 1, color: color(i) }, visible: "legendonly" });
+    });
+    const rows = [];
+    simulations.forEach((sim, i) => {
+      const label = sim.id ? `C${sim.number} · ${sim.name}` : sim.name;
+      const c = sim.r.chart, target = sim.r.target;
+      traces.push({ x: c.x, y: c.series[target], name: `${label} · model ${target}`, type: "scattergl",
+        mode: sim.id ? "markers" : "lines", line: { width: 2.2, color: color(i) },
+        ...(sim.id ? { marker: { size: 3, color: color(i) } } : {}), connectgaps: false });
+      (sim.r.outputs || []).filter((output) => output !== target && c.series[output] !== undefined).forEach((output, j) => {
+        traces.push({ x: c.x, y: c.series[output], name: `${label} · ${output}`, type: "scattergl",
+          mode: sim.id ? "markers" : "lines", line: { width: 1.1, color: color(i + j + 1) },
+          ...(sim.id ? { marker: { size: 2.5, color: color(i + j + 1) } } : {}), connectgaps: false });
+      });
+      traces.push({ x: c.x, y: c.series.__measured, name: `${label} · measured ${target}`, type: "scattergl", mode: "markers",
+        marker: { size: 3, color: color(i) }, visible: i === 0 ? true : "legendonly" });
+      Object.entries(sim.r.parameters || sim.r.params || {}).forEach(([k, v]) => {
+        rows.push(h("tr", {}, h("td", {}, label), h("td", {}, h("code", {}, k)), h("td", { class: "num" }, fmt(v, 5))));
+      });
+    });
+    draw(chart, traces, { height: 560, hovermode: "x unified" });
+    paramsBox.replaceChildren(h("table", { class: "data" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Case"), h("th", {}, "Parameter"), h("th", { class: "num" }, "Value"))),
+      h("tbody", {}, rows.length ? rows : [h("tr", {}, h("td", { colspan: 3, class: "muted" }, "No fitted parameters yet."))])));
+  } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); }
 }
 
 function uncertaintyBlock(u) {
@@ -1838,51 +2328,133 @@ function uncertaintyBlock(u) {
 }
 
 // ------------------------------------------------------------------ step 5: predict
-function renderPredict(main) {
+async function renderPredict(main) {
   const p = S.project;
   if (!p.merged) { main.append(stepHead("Predict", "Merge your data first."), nextBar("", "Back to Data", "data")); return; }
+  const cases = p.cases || [];
+  const selectedId = S.predictCase && cases.some((c) => c.id === S.predictCase)
+    ? S.predictCase
+    : (S.predictCase === null ? null : (cases.length ? cases[0].id : null));
+  const selectedCase = selectedId ? cases.find((c) => c.id === selectedId) : null;
+  const model = selectedCase ? selectedCase.model : p.model;
+  const sourceKey = `${p.id}:${selectedCase ? selectedCase.id : "project"}`;
+  S.predictSources = S.predictSources || {};
+  const sources = S.predictSources[sourceKey] = S.predictSources[sourceKey] || {};
+  const checkUrl = selectedCase ? `/api/projects/${p.id}/cases/${selectedCase.id}/model/check` : `/api/projects/${p.id}/model/check`;
+  let summary;
+  try { summary = await api("POST", checkUrl, { text: model.text, save: false }); }
+  catch (e) {
+    main.append(stepHead("Predict", "The selected model needs attention before it can run."), h("div", { class: "note bad" }, e.message));
+    return;
+  }
+  const inputs = summary.info.inputs.filter((x) => x !== "dt");
   const iv = p.merged.interval;
   const modeSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Prediction type" },
     [["free", "Simulation"], ["ahead", "Forecast from measurements"]].map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "pmode", value: v, checked: i === 0 }), l)));
   const partSeg = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Period" },
-    [["test", "Test period"], ["all", "Whole period"]].map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "ppart", value: v, checked: i === 0 }), l)));
+    [["train", "Trained period"], ["test", "Test period"], ["all", "Whole period"]]
+      .map(([v, l], i) => h("label", {}, h("input", { type: "radio", name: "ppart", value: v, checked: v === "test" }), l)));
   const horizon = h("input", { type: "number", min: 1, value: Math.max(1, Math.round(3600 / iv)), style: { width: "6rem" } });
   const hLabel = h("small", {});
   const horizonField = h("label", { class: "field", hidden: true }, h("span", {}, "Look ahead (steps)"), horizon, hLabel);
   const explain = h("p", { class: "muted" });
+  const sourceNote = h("p", { class: "muted" });
   const chart = h("div", { class: "plot tall" });
   const metricsBox = h("div", {});
-  const dl = h("a", { class: "button ghost small" }, "Download these results (CSV)");
+  const dl = h("a", { class: "button ghost small" }, "Download merged-data results (CSV)");
+  let predictionCsvUrl = null;
+  const downloadCurrentPrediction = (r) => {
+    const series = r.chart.series || {}, names = Object.keys(series);
+    const cell = (value) => {
+      const text = value == null ? "" : String(value);
+      return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    };
+    const lines = [["time", ...names].map(cell).join(",")];
+    r.chart.x.forEach((x, i) => lines.push([x, ...names.map((name) => series[name][i])].map(cell).join(",")));
+    if (predictionCsvUrl) URL.revokeObjectURL(predictionCsvUrl);
+    predictionCsvUrl = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" }));
+    const caseSuffix = selectedCase ? `_case_${cases.indexOf(selectedCase) + 1}` : "";
+    dl.href = predictionCsvUrl;
+    dl.setAttribute("download", `${p.name.replace(/[^A-Za-z0-9_-]+/g, "_")}${caseSuffix}_prediction.csv`);
+    dl.textContent = "Download current prediction (CSV)";
+  };
+
+  const caseSel = cases.length ? h("select", { "aria-label": "Model case", onchange: (e) => { S.predictCase = e.target.value || null; route(); } },
+    h("option", { value: "" }, "Project model"), cases.map((c, i) => h("option", { value: c.id, selected: c.id === selectedId }, `C${i + 1} · ${c.name}`))) : null;
+
+  const inputRows = inputs.map((name) => {
+    const current = sources[name] || { source: "dataset", part: "all" };
+    const value = current.source === "generate" ? "generate" : `dataset-${current.part || "all"}`;
+    const genBox = h("div", {});
+    const sel = h("select", { "aria-label": `Input source for ${name}` }, [
+      h("option", { value: "dataset-all", selected: value === "dataset-all" }, "Dataset · whole"),
+      h("option", { value: "dataset-train", selected: value === "dataset-train" }, "Dataset · trained"),
+      h("option", { value: "dataset-test", selected: value === "dataset-test" }, "Dataset · test"),
+      h("option", { value: "generate", selected: value === "generate" }, "Generate profile…"),
+    ]);
+    sel.addEventListener("change", async () => {
+      if (sel.value === "generate") {
+        await openGenerator(null, {
+          name, key: sourceKey,
+          onDone: () => run(),
+          onCancel: () => { delete sources[name]; sel.value = "dataset-all"; run(); },
+        }, genBox);
+      } else {
+        sources[name] = { source: "dataset", part: sel.value.replace("dataset-", "") };
+        run();
+      }
+    });
+    return h("div", { class: "row center", style: { padding: ".35rem 0", borderBottom: "1px solid var(--rule-2)" } },
+      h("code", {}, name), h("span", { class: "spacer" }), sel, genBox);
+  });
 
   const run = debounce(async () => {
     const mode = $("input[name=pmode]:checked", modeSeg).value, part = $("input[name=ppart]:checked", partSeg).value;
     horizonField.hidden = mode !== "ahead";
     hLabel.textContent = `= ${fmtDuration(+horizon.value * iv)}`;
     explain.textContent = mode === "free"
-      ? "Simulation: the model only gets the inputs (weather, power, …) and runs on its own from the first measured value. This shows whether it has really learned the behaviour."
-      : `Forecast: every ${fmtDuration(+horizon.value * iv)} the model is reset to the measured state and predicts the next ${fmtDuration(+horizon.value * iv)} ahead, like a forecast in a controller would.`;
-    dl.href = `/api/projects/${p.id}/simulate.csv?mode=${mode}&horizon=${horizon.value}&part=${part}`;
+      ? "Simulation: the model only gets the inputs (weather, power, …) and runs on its own from the first measured value. Each input can use a dataset period or its generated profile."
+      : `Forecast: every ${fmtDuration(+horizon.value * iv)} the model is reset to the measured state and predicts the next ${fmtDuration(+horizon.value * iv)} ahead.`;
+    dl.removeAttribute("href");
+    dl.textContent = "Preparing current prediction…";
     chart.replaceChildren(h("div", { class: "loading" }, "Running…"));
     try {
-      const r = await api("POST", `/api/projects/${p.id}/simulate`, { mode, horizon: +horizon.value, part });
+      const body = { mode, horizon: +horizon.value, part, input_sources: sources, extra: inputs };
+      if (selectedCase) body.case = selectedCase.id;
+      const r = await api("POST", `/api/projects/${p.id}/simulate`, body);
+      downloadCurrentPrediction(r);
       chart.replaceChildren();
-      drawSim(chart, r, { showSplit: part === "all" });
-      metricsBox.replaceChildren(metricCards(part === "test" ? r.metrics : r.metrics_test, part === "test" ? "test: " : "test: "));
-    } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); }
+      drawSim(chart, r, { showSplit: part === "all" && !r.strict_inputs });
+      if (r.strict_inputs) {
+        metricsBox.replaceChildren(metricCards(r.metrics, "selected overlap: "));
+        const first = r.chart.x[0] || "start", last = r.chart.x[r.chart.x.length - 1] || "end";
+        sourceNote.textContent = `Strict input selection: simulated ${first} → ${last}, the overlap of the requested period and the selected input sources.`;
+      } else {
+        const periodLabel = part === "train" ? "trained" : part === "test" ? "test" : "whole period";
+        metricsBox.replaceChildren(metricCards(r.metrics, `${periodLabel}: `));
+        sourceNote.textContent = "";
+      }
+    } catch (e) { chart.replaceChildren(h("div", { class: "note bad" }, e.message)); sourceNote.textContent = ""; dl.textContent = "Prediction unavailable"; }
   }, 150);
   [modeSeg, partSeg].forEach((x) => x.addEventListener("change", run));
   horizon.addEventListener("input", run);
 
-  const params = Object.entries(p.model.params || {});
+  const fitted = selectedCase ? selectedCase.fit : p.fit;
+  const params = Object.entries(model.params || {});
   main.append(
-    stepHead("Predict", p.fit ? "Use the fitted model on data it has not seen." : "These results use the starting guesses; fit first for real predictions.",
+    stepHead("Predict", selectedCase ? `Prediction for ${selectedCase.name}.` : (p.fit ? "Use the fitted model on data it has not seen." : "These results use the starting guesses; fit first for real predictions."),
       h("a", { class: "button ghost small", href: `/api/projects/${p.id}/export` }, "Export project (.zip)")),
-    !p.fit ? h("div", { class: "note warn" }, h("p", {}, "No fit yet. ", h("a", { href: `#/p/${p.id}/fit` }, "Go to Fit"))) : null,
+    caseSel ? h("section", { class: "panel" }, h("label", { class: "field", style: { maxWidth: "28rem" } }, h("span", {}, "Model case"), caseSel)) : null,
+    !fitted ? h("div", { class: "note warn" }, h("p", {}, "No fit yet for this model. ", h("a", { href: `#/p/${p.id}/fit` }, "Go to Fit"))) : null,
+    h("section", { class: "panel" },
+      h("h2", {}, "Prediction inputs"),
+      h("p", { class: "muted" }, "For every model input, choose the trained, test, or whole dataset, or generate a profile directly here. Generated profiles replace only that input; the other inputs stay unchanged. Period-limited inputs use only their actual overlap—disjoint periods show an error instead of filling values from another period."),
+      inputs.length ? inputRows : h("p", { class: "muted" }, "This model has no data inputs.")),
     h("section", { class: "panel" },
       h("div", { class: "row" }, h("label", { class: "field" }, h("span", {}, "Type"), modeSeg), h("label", { class: "field" }, h("span", {}, "Period"), partSeg), horizonField,
         h("span", { class: "spacer" }), dl),
-      explain, metricsBox, chart),
-    h("section", { class: "panel" }, h("h2", {}, "Fitted parameters"),
+      explain, sourceNote, metricsBox, chart),
+    h("section", { class: "panel" }, h("h2", {}, "Parameters"),
       h("table", { class: "data", style: { maxWidth: "32rem" } }, h("tbody", {}, params.map(([k, v]) => h("tr", {}, h("td", {}, h("code", {}, "$" + k)), h("td", { class: "num" }, fmt(v.value, 5)))))),
       h("p", { class: "muted", style: { marginTop: "1rem" } }, "The project export contains your files, the merged data, the model, these parameters and a small Python script that reruns everything without this interface.")));
   run();

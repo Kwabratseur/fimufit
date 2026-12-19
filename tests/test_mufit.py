@@ -105,6 +105,21 @@ def test_compile_model():
     assert ldict["Qtr"](10.0, 20.0, 2.0) == pytest.approx((10 - 20) * 0.001 / 2)
 
 
+def test_case_qualified_parameter_reference():
+    lmap, ldict, info = compile_model("y = x + &C2_kUr")
+    assert lmap["y"] == ["x", "&C2_kUr"]
+    assert info["inputs"] == ["x"]
+    assert info["case_refs"] == ["&C2_kUr"]
+    assert ldict["y"](2.0, 5.0) == 7.0
+
+    mf = MultiFitter(model="y = x + &C2_kUr")
+    mf.loadData(pd.DataFrame({"x": [1.0, 2.0, 3.0]}))
+    mf.loadConstants({"&C2_kUr": 5.0})
+    result = mf.run(outputs=["y"])
+    assert result["ok"]
+    assert result["y"].tolist() == [1.0, 6.0, 7.0]
+
+
 @pytest.mark.parametrize("bad", ["x = __import__('os')", "x = a.b", "x = [1, 2]", "x = 'text'",
                                  "x = open(1)", "x = (lambda: 1)()", "nonsense"])
 def test_model_rejects_unsafe(bad):

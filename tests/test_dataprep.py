@@ -66,6 +66,16 @@ def test_merge_custom_interval():
     assert (df.index[1] - df.index[0]) == pd.Timedelta(seconds=120)
 
 
+def test_merge_applies_raw_column_outlier_setting():
+    frame = pd.DataFrame({"x": [10.0, 10.0, 10.0, 10.0, 100.0, 10.0, 10.0, 10.0]},
+                         index=pd.date_range("2025-01-01", periods=8, freq="min"))
+    df = dp.merge([frame], {"interval": 60, "targets": {"x": {
+        "fill": "none", "outliers": {"method": "outlier_z", "threshold": 1.5},
+    }}})
+    assert df["x"].isna().sum() == 1
+    assert df["x"].max() == 10
+
+
 def test_sources_endpoint(tmp_path, monkeypatch):
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
