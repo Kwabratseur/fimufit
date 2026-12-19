@@ -25,6 +25,8 @@ then opens **Model** with three connected cases. Fit **U** on the night closed-b
 **G** on the daytime open- and closed-blind cases. In the synthetic data, `Blind = 0` means open and
 `Blind = 1` means closed; the known responses are `U = 0.8` and `G = 0.65`. The start page's
 **New here? Follow a guided path** checklist plus the expandable tips on each page explain the workflow.
+For the complete walkthrough—including combined Predict, data scopes, and export/rerun instructions—see
+[the user manual](docs/manual.md).
 
 To share on your network: `fimufit-ui --host 0.0.0.0` with `FIMUFIT_PASSWORD` set (the browser then asks
 for a password; any user name works). The Docker setup does this already.
