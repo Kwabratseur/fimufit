@@ -155,6 +155,14 @@ table.data td.num, table.data th.num { text-align: right; }
 .swatch.measured { background: var(--measured); height: .55rem; width: .55rem; border-radius: 50%; }
 .swatch.model { background: var(--model); }
 .start-row { display: flex; gap: .75rem; flex-wrap: wrap; }
+.onboarding-guide { border-color: var(--measured); }
+.onboarding-details { margin-top: .75rem; }
+.onboarding-details summary { cursor: pointer; font-weight: 700; color: var(--measured); }
+.onboarding-steps { margin: .6rem 0 0; padding-left: 1.4rem; display: grid; gap: .45rem; }
+.onboarding-steps li { display: grid; grid-template-columns: minmax(6rem, .2fr) 1fr; gap: .5rem; }
+.onboarding-steps strong { color: var(--ink); }
+.model-syntax-tip { font-size: .9rem; }
+@media (max-width: 600px) { .onboarding-steps li { grid-template-columns: 1fr; gap: .1rem; } }
 .project-list { list-style: none; padding: 0; margin: 0; }
 .project-list li { display: flex; align-items: center; gap: 1rem; padding: .7rem .25rem; border-bottom: 1px solid var(--rule-2); }
 .project-list a { font-weight: 700; color: var(--ink); text-decoration: none; }

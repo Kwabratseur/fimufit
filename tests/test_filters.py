@@ -160,6 +160,32 @@ class TestCasesAPI:
     def test_new_project_has_empty_cases(self, client, project):
         assert project["cases"] == [] and project["filters"] == []
 
+    def test_multi_case_example_is_ready_to_explore(self, client):
+        r = client.post("/api/projects", json={
+            "name": "Guided tour", "example": True, "multi_case": True,
+        })
+        assert r.status_code == 200, r.text
+        p = r.json()
+        assert len(p["cases"]) == 2
+        night, day = p["cases"]
+        assert night["filters"] == [{"column": "Psol", "op": "==", "value": 0}]
+        assert day["filters"] == [{"column": "Psol", "op": ">", "value": 50}]
+        assert day["uses"] == [night["id"]]
+        assert "&C1_U" in day["model"]["text"]
+        assert "&C1_C" in day["model"]["text"]
+        assert night["model"]["params"]["U"]["lo"] == 0.005
+        assert night["model"]["params"]["U"]["hi"] == 1.0
+        assert night["model"]["params"]["C"]["value"] == 1000
+        chain = client.get(f"/api/projects/{p['id']}/cases/chain").json()
+        assert chain["order"].index(night["id"]) < chain["order"].index(day["id"])
+        assert any(e.get("kind") == "parameter" and e.get("ref") == "&C1_U"
+                   for e in chain["edges"])
+
+    def test_multi_case_example_requires_example_data(self, client):
+        r = client.post("/api/projects", json={"name": "Invalid", "multi_case": True})
+        assert r.status_code == 400
+        assert client.get("/api/projects").json() == []
+
     def test_filter_preview(self, client, project):
         pid = project["id"]
         r = client.post(f"/api/projects/{pid}/filters/preview",

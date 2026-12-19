@@ -129,6 +129,32 @@ def new_case(p, name, filters=None):
             "fit": None, "uses": []}
 
 
+def add_multi_case_example(p):
+    """Add a ready-to-explore night → day case chain to an example project."""
+    night = new_case(p, "1 · Night baseline", [{"column": "Psol", "op": "==", "value": 0}])
+    night["model"]["target"] = "Tobj"
+    night["model"]["params"] = {
+        "U": {"value": 0.1, "lo": 0.005, "hi": 1.0, "fit": True},
+        "C": {"value": 1000, "lo": 100, "hi": 20000, "fit": True},
+        "gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": False},
+    }
+    day = new_case(p, "2 · Day solar gain", [{"column": "Psol", "op": ">", "value": 50}])
+    day["model"].update({
+        "text": "Qtr = (Tenv - Tobj) * 0.001 / &C1_U\n"
+                "Qsol = Psol * 0.001 * $gsol\n"
+                "Qel = Pe\n"
+                "dTobj = (Qtr + Qsol + Qel) * dt / &C1_C\n"
+                "Tobj = Tobj + dTobj",
+        "target": "Tobj",
+        "params": {"gsol": {"value": 1.0, "lo": 0.0, "hi": 3.0, "fit": True}},
+        "fixed": {}, "initial": {},
+    })
+    day["uses"] = [night["id"]]
+    p.setdefault("cases", []).extend([night, day])
+    validate_case_graph(p)
+    return p
+
+
 def case_entry(p, cid):
     for c in p.get("cases", []):
         if c["id"] == cid:
@@ -748,6 +774,8 @@ def create_app():
     @app.post("/api/projects")
     async def create(request: Request):
         body = await request.json()
+        if body.get("multi_case") and not body.get("example"):
+            raise HTTPException(400, "The multi-case example requires example data.")
         p = new_project(body.get("name"))
         if body.get("example"):
             for f in sorted(SAMPLES.glob("*")):
@@ -761,6 +789,9 @@ def create_app():
             sync_targets(p)
             save(p)
             do_merge(p)
+            if body.get("multi_case"):
+                add_multi_case_example(p)
+                save(p)
         return load(p["id"])
 
     @app.get("/api/projects/{pid}")

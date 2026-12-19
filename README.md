@@ -19,7 +19,10 @@ Pick whichever suits you:
 | **Server / NAS** | `docker compose up -d`, open `http://<server>:8765` | Docker |
 
 The browser opens by itself. Projects are saved in `~/fimufit` (change with `--data` or `FIMUFIT_HOME`).
-New here? Click **Try it with example data** on the start page.
+New here? Click **Try it with example data** on the start page. For a ready-made tour of cases and
+parameter dependencies, click **Try multi-case example**: it creates a night baseline and a dependent
+day-solar case, then opens **Model** with both editors and the flowchart. Fit the cases in order, and use
+the start page's **New here? Follow a guided path** checklist plus the expandable tips on each page.
 
 To share on your network: `fimufit-ui --host 0.0.0.0` with `FIMUFIT_PASSWORD` set (the browser then asks
 for a password; any user name works). The Docker setup does this already.
